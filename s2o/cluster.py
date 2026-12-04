@@ -88,7 +88,7 @@ def _run_claude(prompt: str, model: str | None, timeout: int) -> dict:
     # 污染使用者的 session picker。改在拋棄式 temp cwd 執行,結束後連那個 project 夾一起清掉。
     tmp_cwd = tempfile.mkdtemp(prefix="s2ocluster")
     try:
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+        r = subprocess.run(cmd, input=prompt, capture_output=True, encoding="utf-8",
                            timeout=timeout, cwd=tmp_cwd)
     except FileNotFoundError:
         raise ClusterError("找不到 `claude` CLI(語意分群需要本機安裝 Claude Code;或改用 --cluster time)")

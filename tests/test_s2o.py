@@ -4,6 +4,7 @@
 import base64
 import json
 import sqlite3
+import sys
 
 from s2o.parse import Step, clean, parse_records, dump_intents
 from s2o.render import demote_headings, render
@@ -97,6 +98,21 @@ def test_normalize_coverage_dedupe_sort_sanitize():
 def test_extract_json_strips_fence():
     assert _extract_json('```json\n{"a":1}\n```') == {"a": 1}
     assert _extract_json('胡言 {"a":1} 亂語') == {"a": 1}
+
+
+def test_claude_subprocess_round_trips_utf8(tmp_path, monkeypatch):
+    from s2o import cluster
+
+    run = cluster.subprocess.run
+    # Echo the prompt as raw bytes through a real subprocess, independent of the locale.
+    child = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+    monkeypatch.setattr(cluster.subprocess, "run",
+                        lambda args, **kw: run([sys.executable, "-c", child], **kw))
+    monkeypatch.setattr(cluster.tempfile, "mkdtemp", lambda **kw: str(tmp_path))
+    monkeypatch.setattr(cluster, "_cleanup_cluster_sessions", lambda path: None)
+
+    result = {"title": "话题分组 🧪"}
+    assert cluster._run_claude(json.dumps(result, ensure_ascii=False), None, 10) == result
 
 
 # ── copilot adapter:append-log replay ──
