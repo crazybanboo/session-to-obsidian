@@ -1,7 +1,17 @@
-"""輸出語言(Obsidian 筆記標籤 + 分群提示)。--lang en|zh-TW,預設 en。"""
+"""输出语言（Obsidian 笔记标签 + 分群提示）。--lang zh-CN|en|zh-TW，默认 zh-CN。"""
 from __future__ import annotations
 
 LABELS = {
+    "zh-CN": {
+        "contents": "目录", "topic": "主题", "phase": "第 {n} 段",
+        "asked": "我问", "steps": "步", "topics": "主题", "images": "图",
+        "canvas": "节点图见", "tool_only": "(仅工具操作)", "other": "其他 / 未分类",
+        "idx_title": "Session 索引",
+        "idx_auto": "自动生成（`s2o index`，请勿手动修改）",
+        "idx_recall": "**回顾用法**：在这里找到相关 session → 打开对应笔记 → "
+                      "用 Outline 跳转主题（或用 Obsidian 搜索）。",
+        "idx_sessions": "场", "idx_topics": "主题",
+    },
     "en": {
         "contents": "Contents", "topic": "Topic", "phase": "Phase {n}",
         "asked": "Asked", "steps": "steps", "topics": "topics", "images": "images",
@@ -25,12 +35,27 @@ LABELS = {
 }
 
 LANGS = list(LABELS)
-DEFAULT_LANG = "en"
+DEFAULT_LANG = "zh-CN"
 
 
 def L(lang: str) -> dict:
     return LABELS.get(lang, LABELS[DEFAULT_LANG])
 
+
+_RULES_COMMON_ZH_CN = """你是对话主题分群器。输入是一场 AI coding session 的步骤清单，每步有 intent（提问）、files（涉及的文件名）、gist（助手首句摘要）。请将步骤归类到几条连贯的主题中，并给整场会话起一个总标题。
+
+规则（严格遵守）：
+1. 每步恰好归入一个主题（不重不漏，所有 1..n 都必须被分配）。
+2. 一个主题 = 一条连贯的问题或任务线。不要碎到每步一个主题；短会话（≤5 步做同一件事）→ 合并为 1 个主题；大场（>50 步）可适当多拆几个主题。
+3. 主题【可以非连续】：时间上隔开但属于同一条任务线的步骤归入同一主题。
+4. 复合提问【不拆分】，整步归入主导/最主要的那条线（结合核心诉求 + files + gist + 后续步骤判断）。
+5. files/gist 是消歧信号：提问字面看不出上下文时（如“这是链接”），根据 files/gist 判断归属哪条线。
+6. 主题名和总标题必须使用「大陆简体中文」（严禁使用繁体字或台湾用语）：主题名简短（≤16 字），总标题涵盖全场（≤24 字）；名称与标题不可含 # [ ] | 与斜线。
+7. 不要空主题。
+
+只输出一段 JSON（不要 code fence、不要其他文字）：
+{"title":"...","topics":[{"name":"...","steps":[1,2,3]}, ...]}
+steps 使用 1-based 原始步号。"""
 
 _RULES_COMMON = """你是對話主題分群器。輸入是一場 AI coding session 的步驟清單,每步有 intent(提問)、files(碰的檔名)、gist(助手首句)。把步驟分到幾條連貫主題,並給整場一個總標題。
 
@@ -47,15 +72,31 @@ _RULES_COMMON = """你是對話主題分群器。輸入是一場 AI coding sessi
 steps 用 1-based 原始步號。"""
 
 _RULES_NAME = {
+    "zh-CN": '6. 主题名和总标题必须使用「大陆简体中文」（严禁使用繁体字或台湾用语）：主题名简短（≤16 字），总标题涵盖全场（≤24 字）；名称与标题不可含 # [ ] | 与斜线。',
     "en": '6. 主題名與總標題請用「英文」:主題名簡短(≤6 words),總標題涵蓋全場(≤10 words);不可含 # [ ] | 與斜線。',
     "zh-TW": '6. 主題名簡短中文(≤16 字),總標題涵蓋全場(≤24 字);名稱與標題不可含 # [ ] | 與斜線。',
 }
 
 
 def cluster_rules(lang: str) -> str:
+    if lang == "zh-CN":
+        return _RULES_COMMON_ZH_CN
     name_rule = _RULES_NAME.get(lang, _RULES_NAME[DEFAULT_LANG])
     return _RULES_COMMON.replace("7. 不要空主題。", name_rule + "\n7. 不要空主題。")
 
+
+_RULES_INCR_ZH_CN = """你是对话主题分群器。这场 AI coding session 之前已经分好主题，后来对话又继续了几步。请把【新步骤】归入已有主题，或为真正的新任务新建主题。输入包含 existing_topics（已有主题名 + 几句代表性提问）和 new_steps（新步骤，每步有 intent、files、gist）。
+
+规则（严格遵守）：
+1. 只处理 new_steps；每个新步骤恰好归入一个主题（不重不漏）。
+2. 延续已有主题任务线的步骤 → 直接复用该已有主题名，【一字不差】照抄。
+3. 只有明确属于新任务/新问题线时才新建主题；不要碎到每步一个主题。
+4. 复合提问不拆分，整步归入主导任务线；files/gist 是消歧信号。
+5. 新主题名必须使用「大陆简体中文」（严禁使用繁体字或台湾用语）：主题名简短（≤16 字）；名称不可含 # [ ] | 与斜线。
+
+只输出一段 JSON（不要 code fence、不要其他文字）：
+{"topics":[{"name":"...","steps":[...]}, ...]}
+steps 使用 new_steps 里的原始步号。"""
 
 _RULES_INCR = """你是對話主題分群器。這場 AI coding session 之前已經分好主題,後來對話又往下延續了幾步。請把【新步驟】歸到既有主題,或替真正的新任務開新主題。輸入有 existing_topics(既有主題名 + 幾句代表性提問)與 new_steps(新步驟,每步有 intent、files、gist)。
 
@@ -72,6 +113,8 @@ steps 用 new_steps 裡的原始步號。"""
 
 
 def cluster_incremental_rules(lang: str) -> str:
+    if lang == "zh-CN":
+        return _RULES_INCR_ZH_CN
     name_rule = _RULES_NAME.get(lang, _RULES_NAME[DEFAULT_LANG]).replace("6. ", "5. ", 1)
     return _RULES_INCR.replace("{name_rule}", name_rule)
 

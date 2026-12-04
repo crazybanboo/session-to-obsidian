@@ -183,6 +183,19 @@ def test_render_i18n_and_frontmatter_escape(tmp_path):
     md2 = (tmp_path / "s" / "slug2.md").read_text(encoding="utf-8")
     assert "## 目錄" in md2 and "**我問**" in md2
 
+    render(steps, clustering, out, "slug3", str(tmp_path / "att"), "_att", noimg=True, lang="zh-CN")
+    md3 = (tmp_path / "s" / "slug3.md").read_text(encoding="utf-8")
+    assert "## 目录" in md3 and "**我问**" in md3 and "# 主题 1 · Topic A" in md3
+
+
+def test_zh_cn_default_and_prompts():
+    from s2o import i18n
+    assert i18n.DEFAULT_LANG == "zh-CN"
+    assert "zh-CN" in i18n.LANGS
+    assert "大陆简体中文" in i18n.cluster_rules("zh-CN")
+    assert "大陆简体中文" in i18n.cluster_incremental_rules("zh-CN")
+    assert "目錄" not in i18n.L("zh-CN")["contents"]
+
 
 def test_parse_skips_meta_and_sidechain():
     recs = [
