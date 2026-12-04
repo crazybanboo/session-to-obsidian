@@ -6,6 +6,25 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+- Import OpenAI Codex CLI sessions (`~/.codex/sessions/**/rollout-*.jsonl`). Reads user
+  and assistant messages, tool calls, and inline images; harness-injected context
+  (`<environment_context>`, `AGENTS.md`, developer instructions) is skipped.
+- Import Antigravity CLI (`agy`) conversations
+  (`~/.gemini/antigravity-cli/conversations/<id>.db`). Decodes the SQLite step store's
+  protobuf payloads (user input, planner response, tool calls, images, timestamps)
+  with the standard library only.
+- `--source codex|agy` for explicit selection; both formats are auto-detected.
+
+### Fixed
+- CLI output is forced to UTF-8, so `✓`/`⚠` and Chinese text no longer crash on
+  Windows consoles or pipes using a legacy code page (e.g. cp936).
+
+### Changed
+- Chinese documentation and CLI status messages are now Simplified Chinese. The
+  secondary README is renamed from `README.zh-TW.md` to `README.zh-CN.md`; Traditional
+  Chinese note output is still available with `--lang zh-TW`.
+
 ## [0.3.0] - 2026-10-13
 
 ### Changed

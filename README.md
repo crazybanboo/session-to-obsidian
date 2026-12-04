@@ -5,9 +5,9 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Turn a **Claude Code** or **GitHub Copilot Chat** session into an Obsidian note that is organized **by topic**, easy to browse, good for writing from, and useful as a memory layer your AI can recall after a context compaction.
+Turn a **Claude Code**, **GitHub Copilot Chat**, **Codex CLI**, or **Antigravity CLI** session into an Obsidian note that is organized **by topic**, easy to browse, good for writing from, and useful as a memory layer your AI can recall after a context compaction.
 
-繁體中文說明見 **[README.zh-TW.md](README.zh-TW.md)**.
+简体中文说明见 **[README.zh-CN.md](README.zh-CN.md)**.
 
 Not a verbatim log dump. It splits one session into **coherent topic threads** (not time slices). Under each topic: *what you asked + the assistant's full narrative + the tools/files/screenshots involved*, with a table of contents on top — plus a cross-session `INDEX.md`.
 
@@ -34,8 +34,14 @@ s2o import ~/.claude/projects/myproj/abc123.jsonl --vault ~/Obsidian
 # A Copilot Chat session (VS Code's chatSessions/<uuid>.jsonl append-log)
 s2o import "~/…/workspaceStorage/<hash>/chatSessions/<uuid>.jsonl" --vault ~/Obsidian
 
-# Output language (labels + generated titles). Default: en
-s2o import <file> --vault ~/Obsidian --lang zh-TW
+# A Codex CLI session (jsonl lives in ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl)
+s2o import "$HOME/.codex/sessions/2026/12/04/rollout-2026-12-04T12-00-00-019ae4c0-1234-7890-8abc-0123456789ab.jsonl" --vault "$HOME/Obsidian"
+
+# An Antigravity CLI conversation (SQLite lives in ~/.gemini/antigravity-cli/conversations/<id>.db)
+s2o import "$HOME/.gemini/antigravity-cli/conversations/019ae4c0-1234-7890-8abc-0123456789ab.db" --vault "$HOME/Obsidian"
+
+# Output language (labels + generated titles). Default: zh-CN
+s2o import <file> --vault ~/Obsidian --lang en
 
 # No LLM — pure time-segmentation (offline / no Claude Code)
 s2o import <file> --vault ~/Obsidian --cluster time
@@ -44,7 +50,9 @@ s2o import <file> --vault ~/Obsidian --cluster time
 s2o index --vault ~/Obsidian
 ```
 
-Source (Claude native / Copilot append-log) is auto-detected. Output goes to `<vault>/90-Meta/sessions/<date>-<source>-<title>/` with a `.md` (recap) and `.canvas` (topic-grouped node graph). Set `S2O_VAULT` to skip `--vault`; `S2O_LANG` to set a default language. Re-importing the same session replaces the previous note (deduped by an `originSessionId` stored in frontmatter). When a session has continued since the last import, s2o keeps its folder name and existing topic grouping and only clusters the new steps, so topic names stay stable across syncs; with no new steps it makes no model call at all. Use `--recluster` to re-cluster the whole session, or `--rename` to rename the folder from the new title.
+Replace the example paths with your session file and vault. Run `agy conversations list` to find the Antigravity conversation ID.
+
+Source (Claude native / Copilot append-log / Codex rollout / Antigravity SQLite) is auto-detected. Output goes to `<vault>/90-Meta/sessions/<date>-<source>-<title>/` with a `.md` (recap) and `.canvas` (topic-grouped node graph). Set `S2O_VAULT` to skip `--vault`; `S2O_LANG` to set a default language. Re-importing the same session replaces the previous note (deduped by an `originSessionId` stored in frontmatter). When a session has continued since the last import, s2o keeps its folder name and existing topic grouping and only clusters the new steps, so topic names stay stable across syncs; with no new steps it makes no model call at all. Use `--recluster` to re-cluster the whole session, or `--rename` to rename the folder from the new title.
 
 ## How it works
 
@@ -59,6 +67,7 @@ Clustering only feeds the LLM **the ask list + each step's touched filenames + t
 
 - **Topic clustering needs the local `claude` CLI** (Claude Code). Without it, use `--cluster time`.
 - Images are not extracted by default (`--images` to enable). By Obsidian convention images live under `_attachments/` (gitignore them; sync via Syncthing to avoid bloating git).
+- Codex and Antigravity are read from their private on-disk formats (Codex rollout JSONL, Antigravity protobuf-in-SQLite). If an upstream CLI changes the format, the adapter may need an update; `--source codex|agy` can force the right reader.
 - Topic names / titles are LLM-generated; quality depends on the model. Re-run a single session to regenerate.
 
 ## Development

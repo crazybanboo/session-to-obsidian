@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "session-to-obsidian"
 version = "0.3.0"
-description = "把 Claude Code / GitHub Copilot 對話 session 變成 Obsidian 裡依語意主題分區、可翻找、可給 Claude compact 後回想的回顧筆記"
+description = "把 Claude Code / GitHub Copilot / Codex / Antigravity 對話 session 變成 Obsidian 裡依語意主題分區、可翻找、可給 Claude compact 後回想的回顧筆記"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "timo9378" }]
-keywords = ["claude-code", "copilot", "obsidian", "llm", "knowledge-management"]
+keywords = ["claude-code", "copilot", "codex", "antigravity", "obsidian", "llm", "knowledge-management"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

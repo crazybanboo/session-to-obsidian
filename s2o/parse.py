@@ -83,7 +83,7 @@ def parse_records(records, *, with_images: bool = False) -> list[Step]:
                          if isinstance(b, dict) and b.get("type") == "tool_result"
                          and isinstance(b.get("content"), list)
                          for x in b["content"] if isinstance(x, dict) and x.get("type") == "image"]
-            if text and len(text) > 1:
+            if text:
                 cur = Step(intent=text, ts=epoch(rec.get("timestamp", "")))
                 steps.append(cur)
             if cur is not None and with_images:

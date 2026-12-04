@@ -1,13 +1,15 @@
 """s2o 單元測試 — 釘住得來不易的邏輯(分群契約 / fence / copilot replay / slug)。
 跑法:pip install pytest && pytest
 """
+import base64
 import json
+import sqlite3
 
 from s2o.parse import Step, clean, parse_records, dump_intents
 from s2o.render import demote_headings, render
 from s2o.slugs import title_slug, session_slug
 from s2o.cluster import normalize, _extract_json, ClusterError
-from s2o.adapters import copilot, detect
+from s2o.adapters import agy, codex, copilot, detect
 from s2o.index import build_index
 from s2o.cli import _under, _read_origin
 import pytest
@@ -115,6 +117,207 @@ def test_copilot_replay(tmp_path):
     assert len(steps) == 1
     assert steps[0].intent == "你好" and steps[0].prose == "哈囉"
     assert "Read" in steps[0].tools
+
+
+# ── codex adapter:rollout jsonl ──
+def test_codex_adapter_filters_injected_and_maps_tools(tmp_path):
+    f = tmp_path / "rollout-2026-12-04.jsonl"
+    img = base64.b64encode(b"codex-img").decode()
+    records_in = [
+        {"timestamp": "2026-12-04T00:00:00Z", "type": "session_meta",
+         "payload": {"id": "codex-sid", "timestamp": "2026-12-04T00:00:00Z"}},
+        {"timestamp": "2026-12-04T00:00:01Z", "type": "response_item",
+         "payload": {"type": "message", "role": "user", "content": [
+             {"type": "input_text", "text": "<environment_context>x</environment_context>"}]}},
+        {"timestamp": "2026-12-04T00:00:02Z", "type": "response_item",
+         "payload": {"type": "message", "role": "user", "content": [
+             {"type": "input_text", "text": "# AGENTS.md\n規則"}]}},
+        {"timestamp": "2026-12-04T00:00:03Z", "type": "response_item",
+         "payload": {"type": "message", "role": "user", "content": [
+             {"type": "input_text", "text": "第一個問題"}]}},
+        {"timestamp": "2026-12-04T00:00:04Z", "type": "response_item",
+         "payload": {"type": "message", "role": "assistant", "content": [
+             {"type": "output_text", "text": "回答。"}]}},
+        {"timestamp": "2026-12-04T00:00:05Z", "type": "response_item",
+         "payload": {"type": "function_call", "name": "read_file", "call_id": "c1",
+                     "arguments": json.dumps({"path": "/x/a.py"})}},
+        {"timestamp": "2026-12-04T00:00:06Z", "type": "response_item",
+         "payload": {"type": "message", "role": "user", "content": [
+             {"type": "input_text", "text": "第二個問題"},
+             {"type": "input_image", "image_url": f"data:image/png;base64,{img}"}]}},
+    ]
+    f.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records_in), encoding="utf-8")
+
+    assert detect(str(f)) == "codex"
+    records, meta = codex.load(str(f))
+    assert meta["session_id"] == "codex-sid"
+    assert meta["date"].startswith("2026-12-04")
+    steps = parse_records(records, with_images=True)
+    assert len(steps) == 2
+    assert steps[0].intent == "第一個問題" and steps[0].prose == "回答。"
+    assert "Read" in steps[0].tools and "/x/a.py" in steps[0].files
+    assert steps[1].intent == "第二個問題"
+    assert len(steps[1].imgs) == 1 and steps[1].imgs[0]["data"] == b"codex-img"
+
+
+def test_codex_events_restore_visible_turns_without_duplicate_messages(tmp_path):
+    def event(kind, **payload):
+        return {"type": "event_msg", "payload": {"type": kind, **payload}}
+
+    def message(role, text):
+        block_type = "input_text" if role == "user" else "output_text"
+        return {"type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": block_type, "text": text}]}}
+
+    prompt = "# AGENTS.md\n请总结这个文件"
+    user_item = event("item_completed", item={"type": "UserMessage", "content": [
+        {"type": "text", "text": prompt}, {"type": "local_image", "path": "screenshot.png"}]})
+    user_copy = message("user", prompt)
+    user_copy["payload"]["content"].extend([
+        {"type": "input_text", "text": "<image name=example>"},
+        {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
+        {"type": "input_text", "text": "</image>"},
+    ])
+    logs = [
+        {"type": "session_meta", "payload": {"id": "codex-session"}},
+        user_copy, user_item,
+        message("user", "<skill>\nInjected skill instructions\n</skill>"),
+        event("item_completed", item={"type": "AgentMessage", "content": [
+            {"type": "Text", "text": "第一条回答"}]}),
+        message("assistant", "第一条回答"),
+        event("task_complete"),
+        event("task_started"),
+        event("user_message", message="好"), event("agent_message", message="第二条回答"),
+        event("task_complete"),
+        event("task_started"),
+        event("user_message", message="好"), message("user", "好"),
+        message("assistant", "第三条回答"), event("agent_message", message="第三条回答"),
+    ]
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("\n".join(map(json.dumps, logs)) + '\n{"type":', encoding="utf-8")
+
+    records, _ = codex.load(path)
+    steps = parse_records(records, with_images=True)
+    assert [(step.intent, step.prose) for step in steps] == [
+        (prompt, "第一条回答"), ("好", "第二条回答"), ("好", "第三条回答")]
+    assert [img["data"] for img in steps[0].imgs] == [b"image"]
+
+
+# ── agy adapter:SQLite + protobuf ──
+def _pb_varint(n):
+    out = bytearray()
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _pb(*pairs):
+    """極簡 protobuf 編碼:int→varint,str/bytes→length-delimited。"""
+    out = b""
+    for field, val in pairs:
+        if isinstance(val, str):
+            val = val.encode()
+        if isinstance(val, int):
+            out += _pb_varint(field << 3) + _pb_varint(val)
+        else:
+            out += _pb_varint((field << 3) | 2) + _pb_varint(len(val)) + val
+    return out
+
+
+def _agy_db(path):
+    db = sqlite3.connect(str(path))
+    db.execute("CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text, "
+               "trajectory_type integer, source integer, PRIMARY KEY (trajectory_id))")
+    db.execute("CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, "
+               "status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, "
+               "metadata blob, error_details blob, permissions blob, task_details blob, "
+               "render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0, "
+               "PRIMARY KEY (idx))")
+    db.execute("INSERT INTO trajectory_meta VALUES ('traj-1','conv-1',4,17)")
+    return db
+
+
+def test_agy_adapter_reads_steps_and_detects_sqlite(tmp_path):
+    f = tmp_path / "conv-1.db"
+    db = _agy_db(f)
+    stamp = _pb((1, 1767225600), (2, 0))          # 2026-01-01T00:00:00Z
+    meta = _pb((1, stamp))
+    img = base64.b64encode(b"agy-img").decode()
+    user = _pb((1, 14), (4, 3), (5, meta), (19, _pb(
+        (2, "Antigravity 問題"), (5, _pb((1, img), (2, "image/png"))))))
+    call = _pb((1, "c1"), (2, "read_file"), (3, json.dumps({"Path": "/y/b.py"})))
+    planner = _pb((1, 15), (4, 3), (5, meta), (20, _pb(
+        (1, "Antigravity 回答。"), (7, call))))
+    other = _pb((1, 132), (4, 3), (5, meta), (140, _pb((1, "tool output"))))
+    for idx, (step_type, payload) in enumerate([(14, user), (15, planner), (132, other)]):
+        db.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?,?,?,?)",
+                   (idx, step_type, 3, payload))
+    db.commit()
+    db.close()
+
+    assert detect(str(f)) == "agy"
+    records, meta_out = agy.load(str(f))
+    assert meta_out["session_id"] == "conv-1"
+    assert meta_out["date"].startswith("2026-01-01")
+    steps = parse_records(records, with_images=True)
+    assert len(steps) == 1
+    assert steps[0].intent == "Antigravity 問題"
+    assert steps[0].prose == "Antigravity 回答。"
+    assert "Read" in steps[0].tools and "/y/b.py" in steps[0].files
+    assert len(steps[0].imgs) == 1 and steps[0].imgs[0]["data"] == b"agy-img"
+
+
+@pytest.mark.parametrize(("step_format", "error"), [
+    (99, "步骤 1.*step_format=99"),
+    (0, "步骤 1.*truncated protobuf field"),
+])
+def test_agy_rejects_unsupported_or_truncated_message(tmp_path, step_format, error):
+    path = tmp_path / "session.db"
+    db = _agy_db(path)
+    db.executemany("INSERT INTO steps (idx, step_type, step_format, step_payload) VALUES (?,?,?,?)", [
+        (0, 14, 0, _pb((19, _pb((2, "好"))))),
+        (1, 15, step_format, b"\xa2\x01\x0a"),
+    ])
+    db.commit()
+    db.close()
+
+    with pytest.raises(ValueError, match=error):
+        agy.load(path)
+
+
+def test_import_scopes_new_ids_and_reuses_legacy_note(tmp_path):
+    from s2o.cli import main
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    claude_file = tmp_path / "claude.jsonl"
+    claude_file.write_text(json.dumps({
+        "sessionId": "conv-1", "message": {"role": "user", "content": "Claude question"}
+    }), encoding="utf-8")
+    codex_file = tmp_path / "rollout.jsonl"
+    codex_file.write_text("\n".join(map(json.dumps, [
+        {"type": "session_meta", "payload": {"id": "conv-1"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "Codex question"}},
+    ])), encoding="utf-8")
+    agy_file = tmp_path / "session.db"
+    db = _agy_db(agy_file)
+    db.execute("INSERT INTO steps (idx, step_type, step_payload) VALUES (0,14,?)",
+               (_pb((19, _pb((2, "AGY question")))),))
+    db.commit()
+    db.close()
+    args = ["--vault", str(vault), "--cluster", "time"]
+    for session in (claude_file, codex_file, agy_file):
+        assert main(["import", str(session), *args]) == 0
+
+    notes = {_read_origin(note): note for note in vault.glob("90-Meta/sessions/*/*.md")}
+    assert set(notes) == {"conv-1", "codex:conv-1", "agy:conv-1"}
+    old_codex = notes["codex:conv-1"]
+    old_codex.write_text(old_codex.read_text(encoding="utf-8").replace(
+        'originSessionId: "codex:conv-1"', 'originSessionId: "conv-1"'), encoding="utf-8")
+    assert main(["import", str(codex_file), *args, "--source", "codex"]) == 0
+    assert {_read_origin(note): note for note in vault.glob("90-Meta/sessions/*/*.md")} == notes
 
 
 # ── index:從帶 frontmatter 的 .md 解析標題 ──

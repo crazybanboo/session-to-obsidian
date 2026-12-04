@@ -2,62 +2,71 @@
 
 [![CI](https://github.com/timo9378/session-to-obsidian/actions/workflows/ci.yml/badge.svg)](https://github.com/timo9378/session-to-obsidian/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/session-to-obsidian.svg)](https://pypi.org/project/session-to-obsidian/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-把一場 **Claude Code** 或 **GitHub Copilot Chat** 的對話 session,變成 Obsidian 裡**依語意主題分區、可快速翻找、可給 Claude compact 後回想、可拿來寫文章**的回顧筆記。
+把一场 **Claude Code**、**GitHub Copilot Chat**、**Codex CLI** 或 **Antigravity CLI** 的对话 session，变成 Obsidian 里**按语义主题分区、可快速翻找、可给 Claude compact 后回想、可拿来写文章**的回顾笔记。
 
 > English: **[README.md](README.md)**
 
-不是逐字 log dump。它把一場 session 拆成**連貫的主題串**(不是時間段),每條主題底下是「我問 + 助手完整敘述 + 用到的工具/檔案/截圖」,頂部附目錄,並維護一份跨 session 的 `INDEX.md` 索引。
+不是逐字 log dump。它把一场 session 拆成**连贯的主题串**（不是时间段），每条主题底下是「我问 + 助手完整叙述 + 用到的工具/文件/截图」，顶部附目录，并维护一份跨 session 的 `INDEX.md` 索引。
 
-## 為什麼
+## 为什么
 
-AI coding 一場 session 常常一次解好幾件事(修個 bug、順手改 UI、中間插一段別的)。事後想翻「那個問題當時怎麼解的」,時間軸沒用——你記得的是**主題**,不是幾點做的。這工具用 LLM 把步驟分到主題,讓筆記照你記憶的方式組織。第一受眾是作者本人;開源是順手。
+AI coding 一场 session 常常一次解好几件事（修个 bug、顺手改 UI、中间插一段别的）。事后想翻「那个问题当时怎么解的」，时间轴没用——你记得的是**主题**，不是几点做的。这工具用 LLM 把步骤分到主题，让笔记按你记忆的方式组织。第一受众是作者本人；开源是顺手。
 
-## 安裝
+## 安装
 
 ```bash
 pipx install session-to-obsidian
 ```
 
-語意分群預設呼叫你**本機的 `claude` CLI**(Claude Code)——零 API 金鑰、吃你現有訂閱。沒裝 Claude Code 也能用,分群退化成時間分段。
+语义分群默认调用你**本机的 `claude` CLI**（Claude Code）——零 API 密钥、用你现有订阅。没装 Claude Code 也能用，分群退化为时间分段。
 
 ## 用法
 
 ```bash
-# Claude Code session(jsonl 在 ~/.claude/projects/<專案>/<uuid>.jsonl)
+# Claude Code session（jsonl 在 ~/.claude/projects/<项目>/<uuid>.jsonl）
 s2o import ~/.claude/projects/myproj/abc123.jsonl --vault ~/Obsidian
 
-# Copilot Chat session(VS Code 的 chatSessions/<uuid>.jsonl append-log)
+# Copilot Chat session（VS Code 的 chatSessions/<uuid>.jsonl append-log）
 s2o import "~/…/workspaceStorage/<hash>/chatSessions/<uuid>.jsonl" --vault ~/Obsidian
 
-# 輸出語言(標籤 + 產生的標題),預設 en
-s2o import <file> --vault ~/Obsidian --lang zh-TW
+# Codex CLI session（jsonl 在 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl）
+s2o import "$HOME/.codex/sessions/2026/12/04/rollout-2026-12-04T12-00-00-019ae4c0-1234-7890-8abc-0123456789ab.jsonl" --vault "$HOME/Obsidian"
 
-# 不靠 LLM,純時間分段(離線 / 無 Claude Code)
+# Antigravity CLI 对话（SQLite 在 ~/.gemini/antigravity-cli/conversations/<id>.db）
+s2o import "$HOME/.gemini/antigravity-cli/conversations/019ae4c0-1234-7890-8abc-0123456789ab.db" --vault "$HOME/Obsidian"
+
+# 输出语言（标签 + 生成的标题），默认 zh-CN
+s2o import <file> --vault ~/Obsidian --lang en
+
+# 不靠 LLM，纯时间分段（离线 / 无 Claude Code）
 s2o import <file> --vault ~/Obsidian --cluster time
 
 # 只重建索引
 s2o index --vault ~/Obsidian
 ```
 
-來源自動偵測。輸出到 `<vault>/90-Meta/sessions/<日期>-<來源>-<標題>/`(`.md` + `.canvas`)。`S2O_VAULT` 可省 `--vault`,`S2O_LANG` 設預設語言。重匯同一場會自動取代舊版(靠 frontmatter 的 `originSessionId` 去重)。場次有續寫時,會沿用原本的資料夾名與主題分組、只替新增的步驟分群,主題名不會每次同步都變;沒有新步驟就完全不呼叫模型。要整場重新分群加 `--recluster`,要依新標題改資料夾名加 `--rename`。
+将示例路径替换为实际的会话文件和笔记库路径。运行 `agy conversations list` 可以找到 Antigravity 会话 ID。
 
-## 它怎麼運作
+来源（Claude / Copilot / Codex / Antigravity）自动检测。输出到 `<vault>/90-Meta/sessions/<日期>-<来源>-<标题>/`（`.md` + `.canvas`）。`S2O_VAULT` 可省 `--vault`，`S2O_LANG` 设默认语言。重新导入同一场会自动取代旧版（靠 frontmatter 的 `originSessionId` 去重）。场次有续写时，会沿用原本的文件夹名与主题分组、只为新增的步骤分群，主题名不会每次同步都变；没有新步骤就完全不调用模型。要整场重新分群加 `--recluster`，要按新标题改文件夹名加 `--rename`。
+
+## 它怎么运作
 
 ```
-偵測來源 → adapter 還原步驟 → 抽「提問+檔名+助手首句」→ 分群(LLM)→ 渲染 .md/.canvas → 更新 INDEX.md
+检测来源 → adapter 还原步骤 → 抽「提问+文件名+助手首句」→ 分群（LLM）→ 渲染 .md/.canvas → 更新 INDEX.md
 ```
 
-分群只餵**提問清單 + 該步檔名 + 助手首句**(不餵全文),token 有界。複合提問歸主導主題、主題可跨時間非連續、每步保留原始步號。
+分群只喂**提问清单 + 该步文件名 + 助手首句**（不喂全文），token 有界。复合提问归主导主题、主题可跨时间非连续、每步保留原始步号。
 
 ## 限制
 
-- **語意分群需要本機 `claude` CLI**(Claude Code)。沒有就 `--cluster time`。
-- 圖片預設不抽(`--images` 開啟);圖走 `_attachments/`(自行 gitignore + Syncthing,避免 git 變肥)。
-- 主題命名/標題由 LLM 產,品質視模型而定;不滿意可重跑單場。
+- **语义分群需要本机 `claude` CLI**（Claude Code）。没有就 `--cluster time`。
+- 图片默认不抽（`--images` 开启）；图走 `_attachments/`（自行 gitignore + Syncthing，避免 git 变肥）。
+- Codex / Antigravity 直接读其私有磁盘格式（Codex rollout JSONL、Antigravity 的 protobuf-in-SQLite）。上游 CLI 改格式时 adapter 可能需跟着更新；可用 `--source codex|agy` 指定读取器。
+- 主题命名/标题由 LLM 生成，质量视模型而定；不满意可重跑单场。
 
-## 開發
+## 开发
 
 ```bash
 pip install pytest -e .
@@ -66,4 +75,4 @@ pytest
 
 ## License
 
-MIT — 見 [LICENSE](LICENSE)。
+MIT — 见 [LICENSE](LICENSE)。

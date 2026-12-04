@@ -16,12 +16,13 @@ pytest
 ```
 s2o/
   parse.py        jsonl → steps (no LLM)
-  adapters/       source detection + restore (copilot append-log replay, claude native)
+  adapters/       source detection + restore (claude native, copilot append-log replay,
+                  codex rollout jsonl, antigravity sqlite/protobuf)
   cluster.py      ask-list → {title, topics}; backends: claude_cli (host Claude), time
   render.py       steps + topics → .md (TOC + topic sections) + .canvas
   index.py        sessions/ → INDEX.md
   slugs.py        title → cross-platform filename slug
-  i18n.py         output labels + clustering prompt (en / zh-TW)
+  i18n.py         output labels + clustering prompt (en / zh-CN / zh-TW)
   cli.py          orchestration (import / index)
 ```
 
@@ -37,4 +38,4 @@ Design rationale lives in [SPEC.md](SPEC.md) — read it before changing cluster
 
 ## Reporting issues
 
-Include the source type (Claude / Copilot), the command you ran, and what the output looked like vs what you expected.
+Include the source type (Claude / Copilot / Codex / Antigravity), the command you ran, and what the output looked like vs what you expected.
