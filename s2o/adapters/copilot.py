@@ -114,7 +114,7 @@ def _replay(src_path) -> dict:
                         else:
                             arr.append(it)
     if state is None:
-        raise ValueError("找不到 kind=0 標頭,不是 VS Code Copilot chat append-log")
+        raise ValueError("找不到 kind=0 标头，不是 VS Code Copilot chat append-log")
     return state
 
 

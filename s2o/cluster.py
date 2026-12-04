@@ -43,7 +43,7 @@ def _extract_json(text: str) -> dict:
             return json.loads(t[a:b + 1])
         except Exception:
             pass
-    raise ClusterError("分群輸出不是合法 JSON")
+    raise ClusterError("分群输出不是合法 JSON")
 
 
 def normalize(clustering: dict, steps: list[Step], lang: str = i18n.DEFAULT_LANG,
@@ -91,13 +91,13 @@ def _run_claude(prompt: str, model: str | None, timeout: int) -> dict:
         r = subprocess.run(cmd, input=prompt, capture_output=True, encoding="utf-8",
                            timeout=timeout, cwd=tmp_cwd)
     except FileNotFoundError:
-        raise ClusterError("找不到 `claude` CLI(語意分群需要本機安裝 Claude Code;或改用 --cluster time)")
+        raise ClusterError("找不到 `claude` CLI（语义分群需要本机安装 Claude Code；或改用 --cluster time）")
     except subprocess.TimeoutExpired:
-        raise ClusterError(f"claude -p 逾時(>{timeout}s)")
+        raise ClusterError(f"claude -p 超时（>{timeout}s）")
     finally:
         _cleanup_cluster_sessions(tmp_cwd)
     if r.returncode != 0:
-        raise ClusterError(f"claude -p 失敗(exit {r.returncode}): {(r.stderr or '')[:200]}")
+        raise ClusterError(f"claude -p 失败（exit {r.returncode}）：{(r.stderr or '')[:200]}")
     return _extract_json(r.stdout)
 
 
@@ -142,7 +142,7 @@ def cluster(steps: list[Step], backend: str = "claude_cli", model: str | None = 
         return normalize(_cluster_time(steps, lang), steps, lang)
     if backend == "claude_cli":
         return normalize(_cluster_claude_cli(steps, model, timeout, lang), steps, lang)
-    raise ClusterError(f"未知分群後端:{backend}(支援 claude_cli / time)")
+    raise ClusterError(f"未知分群后端：{backend}（支持 claude_cli / time）")
 
 
 # ── 增量分群:續寫的場次沿用舊分組,只替新步驟分群(主題名不再每次同步都變) ──
