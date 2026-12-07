@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import i18n
 from .parse import Step, dump_intents, oneline
+from .render import step_heading
 
 GAP = 1200  # time fallback:步間隔 > 20 分鐘 = 換段
 FORBID_LINK = re.compile(r"[#\[\]|]")  # Obsidian 連結/標題不安全字元(`/` 在標題保留、檔名才清)
@@ -182,7 +183,10 @@ def load_previous(md_text: str, steps: list[Step]) -> dict | None:
     n_old = max(heads)
     if n_old > len(steps):
         return None
-    mism = sum(1 for k, h in heads.items() if h != oneline(steps[k - 1].intent)[:100])
+    mism = sum(
+        1 for k, h in heads.items()
+        if h not in (oneline(steps[k - 1].intent)[:100], step_heading(steps[k - 1].intent))
+    )
     if mism > max(1, n_old // 50):          # 容忍 ≤2%(清理規則小幅調整),再多就視為結構改變
         return None
     return {"title": title or "", "topics": topics, "n": n_old}

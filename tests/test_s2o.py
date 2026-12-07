@@ -7,7 +7,7 @@ import sqlite3
 import sys
 
 from s2o.parse import Step, clean, parse_records, dump_intents
-from s2o.render import demote_headings, render
+from s2o.render import demote_headings, escape_html_tags, render, step_heading
 from s2o.slugs import title_slug, session_slug
 from s2o.cluster import normalize, _extract_json, ClusterError
 from s2o.adapters import agy, codex, copilot, detect
@@ -582,3 +582,75 @@ def test_cli_reimport_keeps_topics_and_only_clusters_new_steps(tmp_path, monkeyp
     md = (vault / "90-Meta" / "sessions" / "固定名" / "固定名.md").read_text(encoding="utf-8")
     assert "# 第一次的標題" in md and "原本的主題" in md and "新任務" in md
     assert main(base + ["--recluster"]) == 0 and calls[-1] == "full"
+
+
+# ── render:Obsidian Live Preview 偽 HTML 標籤轉義 ──
+def test_escape_html_tags_handles_placeholders_code_and_autolinks():
+    src = (
+        "reply --id <msg> --item <n> `keep <msg>` ``keep `<n>` `` "
+        "<https://example.com> <user@example.com> a < b && x<3 List<String>"
+    )
+    out = escape_html_tags(src, allow_safe_html=False)
+    assert out == (
+        "reply --id \\<msg> --item \\<n> `keep <msg>` ``keep `<n>` `` "
+        "<https://example.com> <user@example.com> a < b && x<3 List\\<String>"
+    )
+    # 冪等:重複呼叫不會雙重轉義
+    assert escape_html_tags(out, allow_safe_html=False) == out
+
+
+def test_escape_html_tags_prose_preserves_safe_balanced_html_and_fences():
+    src = (
+        "第一行<br>第二行<br />\n"
+        "<details><summary>展開</summary>\n\n內容 <kbd>Ctrl</kbd>\n</details>\n"
+        "```html\n<div><msg>\n```\n"
+        "~~~\n<span><n>\n~~~\n"
+        "<proposed_plan>\n**標題**\n</proposed_plan>\n"
+        "<div><span>未閉合內層</div>\n"
+        "<!-- 已閉合註解 -->\n"
+        "孤立關閉 </span> 與未閉合 <section> 和 <!-- 未閉合註解"
+    )
+    out = escape_html_tags(src, allow_safe_html=True)
+    assert "第一行<br>第二行<br />" in out
+    assert "<details><summary>展開</summary>\n\n內容 <kbd>Ctrl</kbd>\n</details>" in out
+    assert "```html\n<div><msg>\n```" in out
+    assert "~~~\n<span><n>\n~~~" in out
+    assert "\\<proposed_plan>\n**標題**\n\\</proposed_plan>" in out
+    assert "<div>\\<span>未閉合內層</div>" in out
+    assert "<!-- 已閉合註解 -->" in out
+    assert "孤立關閉 \\</span> 與未閉合 \\<section> 和 \\<!-- 未閉合註解" in out
+    assert escape_html_tags(out, allow_safe_html=True) == out
+
+
+def test_render_escapes_html_tags_and_preserves_load_previous(tmp_path):
+    steps = [
+        Step(
+            intent="orca reply --id <msg> --item <n> 請確認",
+            asst=["正文 `<msg>` 保留，但裸寫 <n> 與 <proposed_plan>\n**計畫**\n</proposed_plan> 需轉義。"],
+        ),
+        Step(intent="第二個問題", asst=["正常回答。"]),
+    ]
+    clustering = {"title": "處理 <msg> 問題", "topics": [
+        {"name": "主題甲", "steps": [1]},
+        {"name": "主題乙", "steps": [2]},
+    ]}
+    md = _render_md(tmp_path, steps, clustering)
+    assert "# 處理 \\<msg> 問題" in md
+    assert f"## #1 · {step_heading(steps[0].intent)}" in md
+    assert "> **我問**:orca reply --id \\<msg> --item \\<n> 請確認" in md
+    assert "正文 `<msg>` 保留，但裸寫 \\<n> 與 \\<proposed_plan>" in md
+    assert "\\</proposed_plan> 需轉義。" in md
+
+    canvas = json.loads((tmp_path / "s" / "slug.canvas").read_text(encoding="utf-8"))
+    step0_card = next(n for n in canvas["nodes"] if n["id"] == "step0")["text"]
+    assert "\\<msg>" in step0_card and "\\<n>" in step0_card
+
+    # 新版轉義後的筆記可被 load_previous 正常沿用
+    prev_new = clustermod.load_previous(md, steps)
+    assert prev_new is not None and prev_new["n"] == 2
+    assert prev_new["topics"] == [{"name": "主題甲", "steps": [1]}, {"name": "主題乙", "steps": [2]}]
+
+    # 舊版未轉義筆記升級後仍可被 load_previous 正常沿用(不觸發整場重分群)
+    legacy_md = md.replace("\\<msg>", "<msg>").replace("\\<n>", "<n>")
+    prev_legacy = clustermod.load_previous(legacy_md, steps)
+    assert prev_legacy is not None and prev_legacy["n"] == 2
