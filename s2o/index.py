@@ -182,12 +182,15 @@ def build_index(sessions_dir: str, lang: str = i18n.DEFAULT_LANG, *, vault=None)
                       for l in body if l.startswith("> ") and ("步" in l or "step" in l)), "")
         topics = [m.group(1) for l in body if l.startswith("- [[#")
                   for m in [re.search(r"\|([^\]]+)\]\]", l)] if m]
+        m = re.match(r"(\d{4})-(0[1-9]|1[0-2])(?:-|$)", slug)
+        ym = f"{m.group(1)}-{m.group(2)}" if m else ""
         rows.append({"slug": slug, "title": title, "stats": stats, "topics": topics,
-                     "project": project, "agent": agent, "path": md})
+                     "project": project, "agent": agent, "ym": ym, "path": md})
 
     counts = Counter(r["slug"].casefold() for r in rows)
     rows.sort(key=lambda r: (r["project"] == "Other", r["project"].casefold(), r["project"],
-                             r["agent"] == "Other", r["agent"], r["slug"]))
+                             r["agent"] == "Other", r["agent"],
+                             not r["ym"], r["ym"], r["slug"]))
     L = [f"# {lab['idx_title']}\n",
          f"> {lab['idx_auto']} · {len(rows)} {lab['idx_sessions']}\n",
          f"> {lab['idx_recall']}\n",
@@ -195,13 +198,15 @@ def build_index(sessions_dir: str, lang: str = i18n.DEFAULT_LANG, *, vault=None)
     for project, project_rows in groupby(rows, key=lambda r: r["project"]):
         L.append(f"\n## {project}")
         for agent, agent_rows in groupby(project_rows, key=lambda r: r["agent"]):
-            L.append(f"\n### {agent}\n")
-            for r in agent_rows:
-                link = r["slug"]
-                if link.casefold() == "index" or counts[link.casefold()] > 1:
-                    link = os.path.relpath(r["path"], sessions_dir)[:-3].replace(os.sep, "/")
-                L.append(f"- [[{link}|{r['title']}]] — {r['stats']}")
-                if r["topics"]:
-                    L.append(f"  - {lab['idx_topics']}:{' · '.join(r['topics'])}")
+            L.append(f"\n### {agent}")
+            for month, month_rows in groupby(agent_rows, key=lambda r: r["ym"]):
+                L.append(f"\n#### {month or lab['idx_other']}\n")
+                for r in month_rows:
+                    link = r["slug"]
+                    if link.casefold() == "index" or counts[link.casefold()] > 1:
+                        link = os.path.relpath(r["path"], sessions_dir)[:-3].replace(os.sep, "/")
+                    L.append(f"- [[{link}|{r['title']}]] — {r['stats']}")
+                    if r["topics"]:
+                        L.append(f"  - {lab['idx_topics']}:{' · '.join(r['topics'])}")
     replace_file(index, "\n".join(L).encode("utf-8"))
     return {"sessions": len(rows), "topics": sum(len(r["topics"]) for r in rows)}

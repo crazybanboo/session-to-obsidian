@@ -46,7 +46,7 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 ```
 
 - 来源自动检测（覆盖 Claude / Copilot / Codex / Antigravity），必要时可用 `--source claude|copilot|codex|agy` 显式指定。
-- 输出到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`：`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别时归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录与 Agent 工具两层分组）。
+- 输出到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`：`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别时归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录 → Agent 工具 → 年月三级分组）。
 - **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理早期 1 层扁平目录、2 层 Agent 目录或其他旧项目目录下的旧笔记与旧附件，并将新笔记输出到当前 `<Project>/<Agent>/` 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在默认的 `--cluster claude_cli` 模式下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。
 
 ## 常用选项与子命令
@@ -91,6 +91,6 @@ python "<skill_dir>/scripts/s2o.py" migrate --vault "<vault根目录>"
 ## Recall（compact 后回溯历史会话）
 
 当需要查找过往对话中如何解决某个问题时：
-1. 读取 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录与 Agent 工具总览所有已导入 session 及其主题地图）。
+1. 读取 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录 → Agent 工具 → 年月总览所有已导入 session 及其主题地图）。
 2. 定位相关 session 对应的 `<Project>/<Agent>/<slug>/` 文件夹与 `.md` 文件。
 3. 浏览该笔记顶部的主题目录（TOC），直接跳转到对应主题小节查看完整问答、工具调用与涉及文件。

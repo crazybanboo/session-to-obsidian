@@ -985,11 +985,20 @@ def test_index_groups_project_and_agent_and_disambiguates_same_slug(tmp_path):
     assert build_index(sessions)["sessions"] == 5
     index = (sessions / "INDEX.md").read_text(encoding="utf-8")
     headings = [line for line in index.splitlines() if line.startswith("##")]
-    assert headings == ["## Project", "### Claude", "## Other", "### Agy", "### Codex", "### Other"]
+    assert headings == [
+        "## Project", "### Claude", "#### 其他",
+        "## Other", "### Agy", "#### 2026-06", "#### 2026-12",
+        "### Codex", "#### 其他",
+        "### Other", "#### 其他",
+    ]
     assert "[[Project/Claude/shared/shared|shared]]" in index
     assert "[[Codex/shared/shared|shared]]" in index
     assert "[[2026-06-agy-early|2026-06-agy-early]]" in index
     assert "ordinary" not in index and "hidden" not in index
+    assert build_index(sessions, lang="en")["sessions"] == 5
+    en_headings = [line for line in (sessions / "INDEX.md").read_text(encoding="utf-8").splitlines()
+                   if line.startswith("##")]
+    assert "#### Other" in en_headings and "#### 其他" not in en_headings
 
 
 def test_migrate_previews_and_moves_notes_and_attachments(tmp_path, capsys):

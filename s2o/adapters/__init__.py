@@ -39,7 +39,7 @@ def uri_to_path(raw: str | None) -> str:
 
 def is_temp_workspace(path: str | None) -> bool:
     normalized = uri_to_path(path).replace("\\", "/").casefold().strip("/")
-    return "/orca/acp-temp/" in f"/{normalized}/"
+    return bool(re.search(r"(?:^|/)orca/acp-temp/(?:[^/]+/)*cwd$", normalized))
 
 
 def repo_name_from_url(url: str | None) -> str:
