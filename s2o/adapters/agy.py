@@ -21,6 +21,9 @@ import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import closing
+
+from . import _lookup_files, _record_project, is_temp_workspace, resolve_project
 
 STEP_USER_INPUT = 14
 STEP_PLANNER_RESPONSE = 15
@@ -134,14 +137,63 @@ def _user_text(input_fields: dict) -> str:
     return _str(input_fields, 1).strip()
 
 
+def _workspace_project(db):
+    try:
+        row = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
+        fields = _fields(row[0]) if row and isinstance(row[0], bytes) else {}
+    except (sqlite3.Error, ValueError):
+        return ""
+    workspaces = []
+    for item in fields.get(1, []):
+        if not isinstance(item, bytes):
+            continue
+        try:
+            workspace = _fields(item)
+            uri, root = _str(workspace, 1), _str(workspace, 2)
+            if is_temp_workspace(uri):
+                continue
+            git = _fields(_sub(workspace, 3) or b"")
+        except ValueError:
+            continue
+        workspaces.append((bool(git or root), uri, root, git))
+    for _, uri, root, git in sorted(workspaces, key=lambda item: not item[0]):
+        project = (resolve_project(git_repo=_str(git, 2))
+                   or resolve_project(git_repo=_str(git, 1))
+                   or resolve_project(cwd=root, candidates=[uri]))
+        if project:
+            return project
+    return resolve_project(candidates=[value.decode("utf-8", "replace")
+                                       for value in fields.get(7, []) if isinstance(value, bytes)])
+
+
+def _meta_rows(db):
+    return db.execute("select trajectory_id, cascade_id from trajectory_meta").fetchall()
+
+
+def lookup_projects(search_roots=None) -> dict[str, str]:
+    defaults = (Path.home() / ".gemini" / "antigravity-cli" / "conversations",) if search_roots is None else ()
+    result = {}
+    for path in _lookup_files(search_roots, defaults, "*.db"):
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                ids = {str(value) for row in _meta_rows(db) for value in row if value}
+                project = _workspace_project(db)
+        except (OSError, sqlite3.Error):
+            continue
+        if project:
+            for sid in ids | {path.stem}:
+                _record_project(result, project, sid, f"agy:{sid}")
+    return {sid: project for sid, project in result.items() if project}
+
+
 def load(src_path):
     """→ (records, meta)。session_id = conversation(cascade)id;date = 第一個步驟時間。"""
     uri = Path(src_path).resolve().as_uri() + "?mode=ro"
     try:
         db = sqlite3.connect(uri, uri=True)
         try:
-            meta_rows = db.execute(
-                "select trajectory_id, cascade_id from trajectory_meta").fetchall()
+            meta_rows = _meta_rows(db)
+            project = _workspace_project(db)
             rows = db.execute(
                 "select idx, step_type, step_format, step_payload from steps "
                 "where step_type in (?, ?) order by idx",
@@ -216,4 +268,4 @@ def load(src_path):
                 .isoformat().replace("+00:00", "Z")
         except OSError:
             date = ""
-    return records, {"date": date, "title": "", "session_id": sid}
+    return records, {"date": date, "title": "", "session_id": sid, "project": project}

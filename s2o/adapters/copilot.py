@@ -9,7 +9,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+
+from . import _lookup_files, _ordinary_mode, _record_project, resolve_project
+
+_HEADER_BYTES = 2 * 1024 * 1024
 
 
 def _iso(ms):
@@ -144,6 +151,76 @@ def _load_state(src_path) -> dict:
     return _replay(src_path)  # 退回 replay(讓它丟原本的標頭錯)
 
 
+def _workspace_project(path):
+    if path.parent.name != "chatSessions":
+        return ""
+    workspace = path.parent.parent / "workspace.json"
+    try:
+        if not stat.S_ISREG(_ordinary_mode(workspace)):
+            return ""
+        data = json.loads(workspace.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return ""
+    if isinstance(data, dict):
+        return resolve_project(cwd=data.get("folder"), candidates=[data.get("workspace")])
+    return ""
+
+
+def _workspace_storage():
+    if sys.platform == "win32":
+        base = Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else Path.home() / "AppData" / "Roaming"
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path.home() / ".config"
+    return base / "Code" / "User" / "workspaceStorage"
+
+
+def _session_header(path):
+    with path.open("rb") as stream:
+        first = stream.readline(_HEADER_BYTES + 1)
+        if len(first) > _HEADER_BYTES:
+            return None
+        try:
+            data = json.loads(first)
+        except ValueError:
+            stream.seek(0)
+            raw = stream.read(_HEADER_BYTES + 1)
+            if len(raw) > _HEADER_BYTES:
+                return None
+            data = json.loads(raw)
+    if isinstance(data, dict) and data.get("kind") == 0:
+        data = data.get("v")
+    return data if isinstance(data, dict) else None
+
+
+def lookup_projects(search_roots=None) -> dict[str, str]:
+    defaults = (_workspace_storage(),) if search_roots is None else ()
+    result, projects = {}, {}
+    pattern = "*/chatSessions/*.json*" if search_roots is None else "**/*.json*"
+    for path in _lookup_files(search_roots, defaults, pattern):
+        if path.parent.name != "chatSessions":
+            continue
+        if path.parent not in projects:
+            projects[path.parent] = _workspace_project(path)
+        if not (project := projects[path.parent]):
+            continue
+        try:
+            header = _session_header(path)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if header is None:
+            continue
+        _record_project(result, project, path.stem)
+        for key in ("sessionId", "sessionResource", "creationDate"):
+            value = header.get(key)
+            if type(value) in (str, int, float) and (sid := str(value).strip()):
+                _record_project(result, project, sid)
+                if key == "creationDate":
+                    _record_project(result, project, f"copilot-{sid}")
+    return {sid: project for sid, project in result.items() if project}
+
+
 def load(src_path):
     """→ (records, meta)。records = Claude 格式訊息 list;meta = {date, title}。"""
     state = _load_state(src_path)
@@ -196,5 +273,6 @@ def load(src_path):
     sid = str(state.get("sessionId") or state.get("sessionResource") or "").strip()
     if not sid:
         sid = f"copilot-{state.get('creationDate') or ''}"
-    meta = {"date": _iso(state.get("creationDate")), "title": title, "session_id": sid}
+    meta = {"date": _iso(state.get("creationDate")), "title": title, "session_id": sid,
+            "project": _workspace_project(Path(src_path))}
     return records, meta

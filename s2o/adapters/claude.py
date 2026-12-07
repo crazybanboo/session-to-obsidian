@@ -1,6 +1,44 @@
 """Claude Code 原生 session(jsonl)— 本來就是 Claude 格式,讀進來即可。"""
 from __future__ import annotations
+import json
+from itertools import islice
+from pathlib import Path
+
+from . import _lookup_files, _record_project, resolve_project
 from ..parse import read_jsonl, session_id
+
+
+def _project(src_path, cwd):
+    parent = Path(src_path).parent
+    fallback = str(parent) if not cwd and parent.parent.name == "projects" else None
+    return resolve_project(cwd=cwd or fallback)
+
+
+def lookup_projects(search_roots=None) -> dict[str, str]:
+    defaults = (Path.home() / ".claude" / "projects",) if search_roots is None else ()
+    result = {}
+    pattern = "*/*.jsonl" if search_roots is None else "**/*.jsonl"
+    for path in _lookup_files(search_roots, defaults, pattern):
+        sid = cwd = ""
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in islice(stream, 50):
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(record, dict):
+                        sid = sid or record.get("sessionId")
+                        candidate = record.get("cwd")
+                        if not cwd and isinstance(candidate, str) and candidate.strip():
+                            cwd = candidate
+                        if sid and cwd:
+                            break
+        except (OSError, UnicodeError):
+            continue
+        if project := _project(path, cwd):
+            _record_project(result, project, path.stem, sid if isinstance(sid, str) else "")
+    return {sid: project for sid, project in result.items() if project}
 
 
 def load(src_path):
@@ -12,4 +50,7 @@ def load(src_path):
         if ts:
             date = ts
             break
-    return records, {"date": date, "title": "", "session_id": session_id(records)}
+    cwd = next((r["cwd"] for r in records
+                if isinstance(r.get("cwd"), str) and r["cwd"].strip()), "")
+    return records, {"date": date, "title": "", "session_id": session_id(records),
+                     "project": _project(src_path, cwd)}

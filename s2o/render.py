@@ -236,7 +236,8 @@ def _write_images(steps, groups_idx, attach_abs, noimg):
 
 def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
            attach_abs: str, attach_rel: str, noimg: bool = True,
-           origin_id: str = "", source: str = "", lang: str = i18n.DEFAULT_LANG) -> dict:
+           origin_id: str = "", source: str = "", lang: str = i18n.DEFAULT_LANG,
+           project: str = "") -> dict:
     os.makedirs(out_dir, exist_ok=True)
     lab = i18n.L(lang)
     title = clustering.get("title") or slug
@@ -289,7 +290,11 @@ def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
     if origin_id:
         oid = json.dumps(origin_id.replace("\n", " ").replace("\r", " "), ensure_ascii=False)
         src = json.dumps(source or "unknown", ensure_ascii=False)
-        L += ["---", f"originSessionId: {oid}", f"source: {src}", "---", ""]
+        L += ["---", f"originSessionId: {oid}", f"source: {src}"]
+        if project:
+            project_clean = project.replace("\n", " ").replace("\r", " ")
+            L.append(f"project: {json.dumps(project_clean, ensure_ascii=False)}")
+        L += ["---", ""]
     L += [f"# {escape_html_tags(title, allow_safe_html=False)}\n",
           f"> {len(steps)} {lab['steps']} · {len(groups)} {lab['topics']} · {img_n} {lab['images']}"
           f" · {lab['canvas']} [[{slug}.canvas]]\n",

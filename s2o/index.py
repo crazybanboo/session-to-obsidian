@@ -1,9 +1,9 @@
-"""掃 sessions/<Agent>/<slug>/*.md 與舊 sessions/<slug>/*.md → INDEX.md。
+"""掃三代 session 目錄並重建 INDEX.md。
 只認帶 s2o frontmatter(originSessionId)的筆記,避免把使用者自己的 .md 誤列入。
 """
 from __future__ import annotations
 from collections import Counter
-from itertools import groupby, islice
+from itertools import groupby
 import json
 import os
 import re
@@ -12,16 +12,19 @@ import tempfile
 from pathlib import Path
 
 from . import adapters, i18n
+from .slugs import project_slug
 
 _STATS_TAIL = re.compile(r"·\s*[^·]*\[\[.*$")  # 去掉 stats 尾端「· <canvas標籤> [[x.canvas]]」
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+_FRONTMATTER_BYTES = 64 * 1024
+_AGENT_DIRS = {*adapters.SOURCE_DIRS, "other"}
 
 
 def is_redirected(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
 
 
-def checked_vault_path(vault, path, *, directory=True):
+def checked_vault_path(vault, path, *, directory=True, vacated=()):
     root = Path(os.path.abspath(vault))
     target = Path(os.path.abspath(path))
     if ".." in Path(path).parts or not target.is_relative_to(root) or target == root:
@@ -29,6 +32,8 @@ def checked_vault_path(vault, path, *, directory=True):
     parts = target.relative_to(root).parts
     current = root
     for part in (*parts, None):
+        if current in vacated:
+            break
         try:
             info = current.lstat()
         except FileNotFoundError:
@@ -57,31 +62,55 @@ def replace_file(path, data):
             temporary.unlink(missing_ok=True)
 
 
+def frontmatter_bounds(data: bytes) -> tuple[int, int] | None:
+    """Return the byte offsets after the opener and before the closing delimiter."""
+    lines = data[:_FRONTMATTER_BYTES].splitlines(keepends=True)
+    if not lines or lines[0].removeprefix(b"\xef\xbb\xbf").strip() != b"---":
+        return None
+    start = offset = len(lines[0])
+    for line in lines[1:]:
+        if line.strip() == b"---":
+            if (offset + len(line) == _FRONTMATTER_BYTES and len(data) > _FRONTMATTER_BYTES
+                    and not line.endswith((b"\n", b"\r"))):
+                return None
+            return start, offset
+        offset += len(line)
+    return None
+
+
 def read_frontmatter(md_path) -> dict:
     try:
-        with open(md_path, encoding="utf-8") as f:
-            lines = list(islice(f, 25))
+        with open(md_path, "rb") as f:
+            data = f.read(_FRONTMATTER_BYTES + 1)
+        if not (bounds := frontmatter_bounds(data)):
+            return {}
+        start, end = bounds
+        lines = data[start:end].decode("utf-8").splitlines()
     except (OSError, UnicodeError):
         return {}
     fields = {}
-    if not lines or lines[0].strip() != "---":
-        return fields
-    for ln in lines[1:]:
-        if ln.strip() == "---":
-            return fields
+    for ln in lines:
         key, _, value = ln.partition(":")
-        if key in ("originSessionId", "source"):
+        if key in ("originSessionId", "source", "project"):
             value = value.strip()
             if value.startswith('"'):
                 try:
                     value = json.loads(value)
                 except ValueError:
+                    if key == "project":
+                        continue
                     value = value.strip('"')
             elif value.startswith("'") and value.endswith("'"):
                 value = value[1:-1].replace("''", "'")
+            elif key == "project" and (
+                not value or value.startswith(("[", "{", "'", "|", ">"))
+                or value.casefold() in ("true", "false", "null", "~")
+                or re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?", value, re.I)
+            ):
+                continue
             if isinstance(value, str):
                 fields[key] = value
-    return {}
+    return fields
 
 
 def _session_dirs(entries):
@@ -91,23 +120,36 @@ def _session_dirs(entries):
 
 
 def _is_note(entry):
-    return (entry.name.lower().endswith(".md") and entry.is_file(follow_symlinks=False)
+    return (not entry.name.startswith(".") and entry.name.lower().endswith(".md")
+            and entry.is_file(follow_symlinks=False)
             and not is_redirected(entry.stat(follow_symlinks=False)))
 
 
-def iter_session_mds(sessions_dir) -> list[tuple[str, str | None]]:
-    if not os.path.isdir(sessions_dir):
+def iter_session_mds(sessions_dir) -> list[tuple[str, str | None, str | None]]:
+    rows = [[], [], []]
+
+    def scan(directory, parts):
+        with os.scandir(directory) as stream:
+            entries = list(stream)
+        if (len(parts) == 1
+                or len(parts) >= 2 and parts[-2].casefold() in _AGENT_DIRS):
+            project = parts[0] if len(parts) == 3 else None
+            agent = parts[-2] if len(parts) >= 2 else None
+            rows[len(parts) - 1].extend((note.path, project, agent)
+                                        for note in entries if _is_note(note))
+        if len(parts) < 3:
+            for child in _session_dirs(entries):
+                if len(parts) == 2 and parts[-1].casefold() not in _AGENT_DIRS:
+                    continue
+                scan(child.path, (*parts, child.name))
+
+    try:
+        info = os.lstat(sessions_dir)
+    except FileNotFoundError:
         return []
-    categorized, flat = [], []
-    with os.scandir(sessions_dir) as roots:
-        for root in _session_dirs(roots):
-            with os.scandir(root.path) as entries:
-                children = list(entries)
-            flat.extend((note.path, None) for note in children if _is_note(note))
-            for folder in _session_dirs(children):
-                with os.scandir(folder.path) as entries:
-                    categorized.extend((note.path, root.name) for note in entries if _is_note(note))
-    return sorted(categorized) + sorted(flat)
+    if stat.S_ISDIR(info.st_mode) and not is_redirected(info):
+        scan(sessions_dir, ())
+    return [row for level in reversed(rows) for row in sorted(level)]
 
 
 def build_index(sessions_dir: str, lang: str = i18n.DEFAULT_LANG, *, vault=None) -> dict:
@@ -119,14 +161,15 @@ def build_index(sessions_dir: str, lang: str = i18n.DEFAULT_LANG, *, vault=None)
         raise FileNotFoundError(sessions_dir)
     lab = i18n.L(lang)
     rows = []
-    for md, category_dir in iter_session_mds(sessions_dir):
+    for md, project_dir, agent_dir in iter_session_mds(sessions_dir):
         slug = os.path.basename(md)[:-3]
         fields = read_frontmatter(md)
         origin_id = fields.get("originSessionId")
         if not origin_id:
             continue
         source = adapters.infer_source(fields.get("source"), origin_id, slug)
-        agent = adapters.source_dir(source) if source else (category_dir or "Other")
+        agent = adapters.source_dir(source or agent_dir)
+        project = project_slug(fields.get("project", "")) or project_slug(project_dir or "") or "Other"
         try:
             with open(md, encoding="utf-8") as f:
                 lines = f.read().splitlines()
@@ -139,23 +182,21 @@ def build_index(sessions_dir: str, lang: str = i18n.DEFAULT_LANG, *, vault=None)
                       for l in body if l.startswith("> ") and ("步" in l or "step" in l)), "")
         topics = [m.group(1) for l in body if l.startswith("- [[#")
                   for m in [re.search(r"\|([^\]]+)\]\]", l)] if m]
-        m = re.match(r"(\d{4})-(0[1-9]|1[0-2])(?:-|$)", slug)
-        ym = f"{m.group(1)}-{m.group(2)}" if m else ""
         rows.append({"slug": slug, "title": title, "stats": stats, "topics": topics,
-                     "ym": ym, "agent": agent, "path": md})
+                     "project": project, "agent": agent, "path": md})
 
     counts = Counter(r["slug"].casefold() for r in rows)
-    rows.sort(key=lambda r: (r["agent"] == "Other", r["agent"],
-                             not r["ym"], r["ym"], r["slug"]))
+    rows.sort(key=lambda r: (r["project"] == "Other", r["project"].casefold(), r["project"],
+                             r["agent"] == "Other", r["agent"], r["slug"]))
     L = [f"# {lab['idx_title']}\n",
          f"> {lab['idx_auto']} · {len(rows)} {lab['idx_sessions']}\n",
          f"> {lab['idx_recall']}\n",
          "---\n"]
-    for agent, agent_rows in groupby(rows, key=lambda r: r["agent"]):
-        L.append(f"\n## {agent}")
-        for month, month_rows in groupby(agent_rows, key=lambda r: r["ym"]):
-            L.append(f"\n### {month or lab['idx_other']}\n")
-            for r in month_rows:
+    for project, project_rows in groupby(rows, key=lambda r: r["project"]):
+        L.append(f"\n## {project}")
+        for agent, agent_rows in groupby(project_rows, key=lambda r: r["agent"]):
+            L.append(f"\n### {agent}\n")
+            for r in agent_rows:
                 link = r["slug"]
                 if link.casefold() == "index" or counts[link.casefold()] > 1:
                     link = os.path.relpath(r["path"], sessions_dir)[:-3].replace(os.sep, "/")

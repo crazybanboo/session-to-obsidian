@@ -14,7 +14,10 @@ from __future__ import annotations
 import json
 import os
 import re
+from itertools import islice
+from pathlib import Path
 
+from . import _lookup_files, _record_project, resolve_project
 from ..parse import read_jsonl
 
 # Codex 以 user 角色注入的系統內容(不是使用者真的打的字)
@@ -127,10 +130,48 @@ def _record(role, blocks, timestamp):
     return {"timestamp": timestamp, "message": {"role": role, "content": blocks}}
 
 
+def _workspace(payload):
+    git = payload.get("git")
+    roots = payload.get("runtime_workspace_roots")
+    cwd = payload.get("cwd")
+    project = resolve_project(git_repo=git.get("repository_url") if isinstance(git, dict) else None,
+                              cwd=cwd, candidates=roots if isinstance(roots, list) else None)
+    return cwd or "", project
+
+
+def lookup_projects(search_roots=None) -> dict[str, str]:
+    defaults = ()
+    if search_roots is None:
+        configured = os.environ.get("CODEX_HOME")
+        home = Path(configured).expanduser() if configured else Path.home() / ".codex"
+        defaults = (home / "sessions", home / "archived_sessions")
+    result = {}
+    for path in _lookup_files(search_roots, defaults, "**/rollout-*.jsonl"):
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in islice(stream, 50):
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(record, dict) or record.get("type") != "session_meta":
+                        continue
+                    payload = record.get("payload")
+                    if isinstance(payload, dict):
+                        _, project = _workspace(payload)
+                        if project:
+                            sid = payload.get("id") or payload.get("session_id") or path.stem
+                            _record_project(result, project, str(sid), f"codex:{sid}", path.stem)
+                    break
+        except (OSError, UnicodeError):
+            continue
+    return {sid: project for sid, project in result.items() if project}
+
+
 def load(src_path):
     """→ (records, meta)。meta.date = session_meta 起始時間;session_id = Codex session id。"""
     records = []
-    date = sid = ""
+    date = sid = cwd = project = ""
     pending = None
 
     def flush():
@@ -152,6 +193,8 @@ def load(src_path):
         if typ == "session_meta":
             sid = sid or str(q.get("id") or q.get("session_id") or "")
             date = date or q.get("timestamp") or ts
+            workspace, resolved = _workspace(q)
+            cwd, project = cwd or workspace, project or resolved
             continue
         qt = q.get("type")
         message = _message(typ, q)
@@ -184,4 +227,5 @@ def load(src_path):
         sid = os.path.splitext(os.path.basename(src_path))[0]
     first_user = next((r["message"]["content"][0]["text"] for r in records
                        if r["message"]["role"] == "user"), "")
-    return records, {"date": date, "title": first_user[:50].strip(), "session_id": sid}
+    return records, {"date": date, "title": first_user[:50].strip(), "session_id": sid,
+                     "cwd": cwd, "project": project}

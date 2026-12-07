@@ -3,7 +3,20 @@ from __future__ import annotations
 import re
 
 # Windows/Android/Linux 共同禁用 + Obsidian 連結不安全
-_FORBID = re.compile(r'[\\/:*?"<>|\n\r\t#\[\]]')
+_FORBID = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f#\[\]]')
+_WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]", re.IGNORECASE)
+
+
+def project_slug(name: str, width: int = 64) -> str:
+    name = re.sub(r"\s+", " ", _FORBID.sub("", name or "")).strip(" .")
+    if _WINDOWS_DEVICE.fullmatch(name.partition(".")[0].rstrip()):
+        return ""
+    for index, char in enumerate(name):
+        width -= 2 if ord(char) > 0x2E80 else 1
+        if width < 0:
+            name = name[:index].rstrip(" .")
+            break
+    return "" if _WINDOWS_DEVICE.fullmatch(name.partition(".")[0].rstrip()) else name
 
 
 def title_slug(title: str, width: int = 48) -> str:
