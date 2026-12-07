@@ -12,7 +12,7 @@ import os
 import shutil
 import sys
 
-from . import adapters, cluster as clustermod, i18n, index as indexmod, parse, render
+from . import __version__, adapters, cluster as clustermod, i18n, index as indexmod, parse, render
 from .slugs import session_slug
 
 
@@ -200,6 +200,7 @@ def main(argv=None) -> int:
     env_vault = os.environ.get("S2O_VAULT")
     env_lang = os.environ.get("S2O_LANG", i18n.DEFAULT_LANG)
     p = argparse.ArgumentParser(prog="s2o", description="Claude Code / Copilot / Codex / Antigravity session → Obsidian topic recap")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp):
