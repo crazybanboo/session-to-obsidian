@@ -46,8 +46,8 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 ```
 
 - 来源自动检测（覆盖 Claude / Copilot / Codex / Antigravity），必要时可用 `--source claude|copilot|codex|agy` 显式指定。
-- 输出到 `<vault>/90-Meta/sessions/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`。
-- **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版，默认保留原文件夹名；在默认的 `--cluster claude_cli` 模式下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。
+- 输出到 `<vault>/90-Meta/sessions/<Agent>/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`，`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按 Agent 工具与年月分组）。
+- **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理历史扁平目录中的旧笔记与旧附件，并将新笔记输出到对应 Agent 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在默认的 `--cluster claude_cli` 模式下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。
 
 ## 常用选项与子命令
 
@@ -59,9 +59,9 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 - `--model <id>`：指定 `claude_cli` 分群使用的模型。
 - `--timeout <秒>`：`claude_cli` 调用超时秒数（默认 `180`）。
 - `--no-fallback`：整场 `claude_cli` 分群失败时不自动退回时间分段，直接报错退出（不影响续写增量分群失败时保留旧分组并归入「其他」的保护行为）。
-- `--images`：提取对话中的截图到 `<vault>/_attachments/sessions/<slug>/`（默认纯文本）。
-- `--subdir <相对路径>`：笔记在 Vault 内的存放目录（默认 `90-Meta/sessions`）。
-- `--attachments <相对路径>`：图片附件在 Vault 内的存放目录（默认 `_attachments/sessions`）。
+- `--images`：提取对话中的截图到 `<vault>/_attachments/sessions/<Agent>/<slug>/`（默认纯文本）。
+- `--subdir <相对路径>`：笔记在 Vault 内的存放根目录（默认 `90-Meta/sessions`，各场会话按工具归入其下的 `Claude/`、`Copilot/`、`Codex/`、`Agy/`）。
+- `--attachments <相对路径>`：图片附件在 Vault 内的存放根目录（默认 `_attachments/sessions`，按工具归入 `<Agent>/<slug>/`）。
 - `--slug <名称>`：手动指定输出文件夹名（覆盖 `<日期>-<来源>-<标题>`）。
 - `--recluster`：续写重导时放弃旧分组，对整场重新分群。
 - `--rename`：重导时按新生成的标题重命名文件夹（默认保留旧名以免破坏 wikilink）。
@@ -73,9 +73,23 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 python "<skill_dir>/scripts/s2o.py" index --vault "<vault根目录>"
 ```
 
+### 迁移历史扁平目录
+
+如果 Vault 中已有早期版本平铺导出在 `<vault>/90-Meta/sessions/<slug>/` 下的旧会话，可一键迁移到对应的 `Claude/`、`Copilot/`、`Codex/`、`Agy/` 目录（同时迁移本地附件、修正 `.md`/`.canvas` 中的附件链接并重建 `INDEX.md`）：
+
+```bash
+# 先预览迁移计划（不改动文件）
+python "<skill_dir>/scripts/s2o.py" migrate --vault "<vault根目录>" --dry-run
+
+# 确认无误后执行正式迁移
+python "<skill_dir>/scripts/s2o.py" migrate --vault "<vault根目录>"
+```
+
+常用选项：`--subdir`、`--attachments`、`--lang`、`--dry-run`、`--no-index`。遇到目标冲突、附件目录与分类名冲突/歧义、非 s2o 目录或无法识别来源的目录时会自动跳过，不会覆盖已有文件；若笔记引用了附件但本地未找到旧附件目录，会正常迁移笔记、保留原链接并打印警告。
+
 ## Recall（compact 后回溯历史会话）
 
 当需要查找过往对话中如何解决某个问题时：
-1. 读取 `<vault>/90-Meta/sessions/INDEX.md`（总览所有已导入 session 及其主题地图）。
-2. 定位相关 session 对应的文件夹与 `.md` 文件。
+1. 读取 `<vault>/90-Meta/sessions/INDEX.md`（按 Agent 工具与年月总览所有已导入 session 及其主题地图）。
+2. 定位相关 session 对应的 `<Agent>/<slug>/` 文件夹与 `.md` 文件。
 3. 浏览该笔记顶部的主题目录（TOC），直接跳转到对应主题小节查看完整问答、工具调用与涉及文件。

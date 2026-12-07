@@ -5,6 +5,7 @@ import base64
 import json
 import sqlite3
 import sys
+from pathlib import Path
 
 from s2o.parse import Step, clean, parse_records, dump_intents
 from s2o.render import demote_headings, escape_html_tags, render, step_heading
@@ -327,13 +328,654 @@ def test_import_scopes_new_ids_and_reuses_legacy_note(tmp_path):
     for session in (claude_file, codex_file, agy_file):
         assert main(["import", str(session), *args]) == 0
 
-    notes = {_read_origin(note): note for note in vault.glob("90-Meta/sessions/*/*.md")}
+    notes = {_read_origin(note): note for note in vault.glob("90-Meta/sessions/*/*/*.md")}
     assert set(notes) == {"conv-1", "codex:conv-1", "agy:conv-1"}
+    assert {key: path.parent.parent.name for key, path in notes.items()} == {
+        "conv-1": "Claude", "codex:conv-1": "Codex", "agy:conv-1": "Agy",
+    }
     old_codex = notes["codex:conv-1"]
     old_codex.write_text(old_codex.read_text(encoding="utf-8").replace(
         'originSessionId: "codex:conv-1"', 'originSessionId: "conv-1"'), encoding="utf-8")
     assert main(["import", str(codex_file), *args, "--source", "codex"]) == 0
-    assert {_read_origin(note): note for note in vault.glob("90-Meta/sessions/*/*.md")} == notes
+    assert {_read_origin(note): note for note in vault.glob("90-Meta/sessions/*/*/*.md")} == notes
+
+
+def test_source_dir_and_infer_source():
+    from s2o.adapters import infer_source, source_dir
+
+    for source, folder in (("claude", "Claude"), ("copilot", "Copilot"),
+                           ("codex", "Codex"), ("agy", "Agy")):
+        assert source_dir(f" {source.upper()} ") == folder
+        assert infer_source(source=source.upper(), origin_id="other:x") == source
+        assert infer_source(source="../Claude", origin_id=f"{source.upper()}:x") == source
+        for prefix in ("", "2026-06-", "2026-12-04-"):
+            assert infer_source(slug=f"{prefix}{source.upper()}-title") == source
+    for invalid in (None, "unknown", "../codex", "claude/copilot", "codexish"):
+        assert source_dir(invalid) == "Other"
+        assert infer_source(source=invalid, slug=invalid) is None
+    assert infer_source("agy", "codex:x", "claude-demo") == "agy"
+    assert infer_source("other", "codex:x", "claude-demo") == "codex"
+
+
+def test_import_categorizes_agent_and_attachments(tmp_path, monkeypatch):
+    from s2o import adapters
+    from s2o.cli import main
+
+    src = tmp_path / "session.jsonl"
+    src.touch()
+    records = [{"type": "user", "message": {"role": "user",
+                "content": [{"type": "text", "text": "A question"}, _img_block(b"image")]}}]
+    sessions = tmp_path / "90-Meta" / "sessions"
+    agents = [("claude", "Claude", "Demo"), ("copilot", "Copilot", "demo"),
+              ("codex", "Codex", "demo"), ("agy", "Agy", "Demo")]
+    for source, agent, slug in agents:
+        monkeypatch.setattr(getattr(adapters, source), "load",
+                            lambda path: (records, {"date": "2026-12-04", "session_id": "test"}))
+        assert main(["import", str(src), "--vault", str(tmp_path), "--source", source,
+                     "--cluster", "time", "--images", "--slug", slug, "--lang", "en"]) == 0
+        folder = sessions / agent / slug
+        link = f"_attachments/sessions/{agent}/{slug}/shot_000.png"
+        assert (tmp_path / link).read_bytes() == b"image"
+        assert f"![[{link}]]" in (folder / f"{slug}.md").read_text(encoding="utf-8")
+        canvas = json.loads((folder / f"{slug}.canvas").read_text(encoding="utf-8"))
+        assert [node["file"] for node in canvas["nodes"] if node["type"] == "file"] == [link]
+    index = (sessions / "INDEX.md").read_text(encoding="utf-8")
+    for _, agent, slug in agents:
+        assert f"## {agent}\n\n### Other" in index
+        assert f"[[{agent}/{slug}/{slug}|" in index
+
+
+def _write_session_note(folder, metadata, body=""):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{folder.name}.md"
+    path.write_text(f"---\n{metadata}\n---\n# {folder.name}\n{body}", encoding="utf-8")
+    return path
+
+
+def test_index_groups_agent_month_and_disambiguates_same_slug(tmp_path):
+    from s2o.index import iter_session_mds
+
+    sessions = tmp_path / "sessions [notes]"
+    claude = _write_session_note(sessions / "Claude" / "shared", 'originSessionId: "x"\nsource: CLAUDE')
+    codex = _write_session_note(sessions / "Codex" / "shared", "originSessionId: opaque")
+    early = _write_session_note(sessions / "2026-06-agy-early", "originSessionId: old")
+    _write_session_note(sessions / "2026-12-agy-late", "originSessionId: agy:late")
+    _write_session_note(sessions / "unknown", "originSessionId: legacy")
+    _write_session_note(sessions / ".hidden", "originSessionId: hidden")
+    _write_session_note(sessions / "ordinary", "source: claude", "originSessionId: outside frontmatter")
+    found = iter_session_mds(sessions)
+    assert found[:2] == [(str(claude), "Claude"), (str(codex), "Codex")]
+    assert (str(early), None) in found
+    assert build_index(sessions)["sessions"] == 5
+    index = (sessions / "INDEX.md").read_text(encoding="utf-8")
+    headings = [line for line in index.splitlines() if line.startswith("##")]
+    assert headings == ["## Agy", "### 2026-06", "### 2026-12", "## Claude", "### 其他",
+                        "## Codex", "### 其他", "## Other", "### 其他"]
+    assert "[[Claude/shared/shared|shared]]" in index
+    assert "[[Codex/shared/shared|shared]]" in index
+    assert "[[2026-06-agy-early|2026-06-agy-early]]" in index
+    assert "ordinary" not in index and "hidden" not in index
+
+
+def test_migrate_previews_and_moves_notes_and_attachments(tmp_path, capsys):
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions [notes]"
+    attachments = tmp_path / "assets" / "images"
+    slug = "codex-legacy"
+    old_link = f"assets/images/{slug}/a.png"
+    new_link = f"assets/images/Codex/{slug}/a.png"
+    note = _write_session_note(sessions / slug, "originSessionId: codex:1",
+                               f"![[{old_link}]]\n[[{old_link}]]")
+    canvas = note.with_suffix(".canvas")
+    canvas.write_text(json.dumps({"nodes": [{"type": "file", "file": old_link},
+                                           {"type": "text", "file": old_link}]}), encoding="utf-8")
+    (attachments / slug).mkdir(parents=True)
+    (attachments / slug / "a.png").write_bytes(b"image")
+    missing = _write_session_note(sessions / "agy-missing", "originSessionId: agy:2",
+                                  "![[assets/images/agy-missing/a.png]]")
+    existing = _write_session_note(sessions / "Claude" / "clash", "originSessionId: existing")
+    clash = _write_session_note(sessions / "clash", "originSessionId: clash\nsource: claude")
+    att_clash = _write_session_note(sessions / "att-clash", "originSessionId: codex:3")
+    (attachments / "att-clash").mkdir()
+    (attachments / "Codex" / "att-clash").mkdir(parents=True)
+    unknown = _write_session_note(sessions / "unknown", "originSessionId: unknown")
+    ordinary = _write_session_note(sessions / "ordinary", "source: agy")
+    index = sessions / "INDEX.md"
+    index.write_text("original index", encoding="utf-8")
+    args = ["migrate", "--vault", str(tmp_path), "--subdir", sessions.name,
+            "--attachments", "assets/images"]
+
+    def snapshot():
+        return {path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+                for path in tmp_path.rglob("*")}
+
+    before = snapshot()
+    assert main([*args, "--dry-run"]) == 0
+    assert snapshot() == before
+    assert "预计移动 2 场" in capsys.readouterr().out
+
+    assert main(args) == 0
+    out, err = capsys.readouterr()
+    assert "已移动 2 场 · 跳过 3 场 · 冲突 2 场" in out
+    assert "缺少本地附件" in err and "无法识别来源" in err
+    assert not note.parent.exists() and not (attachments / slug).exists()
+    assert (tmp_path / new_link).read_bytes() == b"image"
+    imported = sessions / "Codex" / slug / note.name
+    assert f"![[{new_link}]]\n[[{old_link}]]" in imported.read_text(encoding="utf-8")
+    data = json.loads(imported.with_suffix(".canvas").read_text(encoding="utf-8"))
+    assert [node["file"] for node in data["nodes"]] == [new_link, old_link]
+    moved_missing = sessions / "Agy" / missing.parent.name / missing.name
+    assert moved_missing.read_bytes() == before[missing.relative_to(tmp_path)]
+    for untouched in (existing, clash, att_clash, unknown, ordinary):
+        assert untouched.read_bytes() == before[untouched.relative_to(tmp_path)]
+    assert (attachments / "att-clash").is_dir()
+    assert "## Codex" in index.read_text(encoding="utf-8")
+
+    _write_session_note(sessions / "claude-new", "originSessionId: new")
+    saved_index = index.read_bytes()
+    assert main([*args, "--no-index"]) == 0
+    assert (sessions / "Claude" / "claude-new").is_dir()
+    assert index.read_bytes() == saved_index
+
+
+@pytest.mark.parametrize("slug", ["Codex", "legacy-with-nested-attachments"])
+def test_legacy_attachment_tree_is_never_deleted_or_moved(tmp_path, capsys, slug):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    source.write_text("\n".join(map(json.dumps, [
+        {"type": "session_meta", "payload": {"id": "legacy"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "Question"}},
+    ])), encoding="utf-8")
+    sessions = tmp_path / "90-Meta" / "sessions"
+    legacy = _write_session_note(sessions / slug, "originSessionId: legacy\nsource: CODEX")
+    other = tmp_path / "_attachments" / "sessions" / slug / "another" / "shot.png"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"keep")
+    vault = ["--vault", str(tmp_path)]
+    assert main(["migrate", *vault, "--no-index"]) == 0
+    assert "跳过 1 场 · 冲突 1 场" in capsys.readouterr().out
+    assert legacy.exists()
+    assert main(["import", str(source), *vault, "--cluster", "time"]) == 0
+    assert not legacy.exists()
+    assert (sessions / "Codex" / slug / f"{slug}.md").is_file()
+    assert other.read_bytes() == b"keep"
+
+
+def test_failed_import_preserves_flat_note_when_category_is_file(tmp_path):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source)
+    from s2o.adapters import claude
+    _, meta = claude.load(source)
+    sessions = tmp_path / "90-Meta" / "sessions"
+    note = _write_session_note(sessions / "old", f"originSessionId: {meta['session_id']}\nsource: claude")
+    original = note.read_bytes()
+    (sessions / "Claude").write_bytes(b"block")
+    attachment = tmp_path / "_attachments" / "sessions" / "old" / "shot.png"
+    attachment.parent.mkdir(parents=True)
+    attachment.write_bytes(b"keep")
+    assert main(["import", str(source), "--vault", str(tmp_path), "--cluster", "time"]) == 1
+    assert note.read_bytes() == original
+    assert attachment.read_bytes() == b"keep"
+
+
+def test_reimport_commit_failure_restores_previous_note_and_attachment(tmp_path, monkeypatch):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source)
+    args = ["import", str(source), "--vault", str(tmp_path), "--cluster", "time",
+            "--slug", "existing", "--images", "--no-index"]
+    assert main(args) == 0
+    note = tmp_path / "90-Meta" / "sessions" / "Claude" / "existing" / "existing.md"
+    note.write_bytes(note.read_bytes() + b"\nPrevious note")
+    original = note.read_bytes()
+    image = tmp_path / "_attachments" / "sessions" / "Claude" / "existing" / "keep.png"
+    image.write_bytes(b"previous image")
+    rename = Path.rename
+
+    def fail_attachment_commit(path, target):
+        if path.name == "new" and target == image.parent:
+            raise PermissionError(target)
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_attachment_commit)
+    assert main(args) == 1
+    assert note.read_bytes() == original
+    assert image.read_bytes() == b"previous image"
+    assert not list(tmp_path.rglob(".s2o-*"))
+
+
+def test_migration_readonly_note_restores_folders_and_prior_rewrites(tmp_path, monkeypatch):
+    import os
+    import stat
+    from s2o.cli import _move_session
+
+    folder = tmp_path / "sessions" / "demo"
+    dst = folder.parent / "Claude" / folder.name
+    folder.mkdir(parents=True)
+    old_att = tmp_path / "images" / "demo"
+    new_att = old_att.parent / "Claude" / old_att.name
+    old_att.mkdir(parents=True)
+    (old_att / "shot.png").write_bytes(b"image")
+    first = folder / "first.md"
+    readonly = folder / "readonly.md"
+    first.write_bytes(b"first")
+    readonly.write_bytes(b"readonly")
+    readonly.chmod(stat.S_IREAD)
+    replace = os.replace
+
+    def reject_readonly(source, target):
+        if target == dst / readonly.name:
+            raise PermissionError(target)
+        return replace(source, target)
+
+    if sys.platform != "win32":
+        monkeypatch.setattr(os, "replace", reject_readonly)
+    try:
+        with pytest.raises(OSError):
+            _move_session(folder, dst, old_att, new_att, True, {
+                first.name: (b"first", b"changed"), readonly.name: (b"readonly", b"changed"),
+            })
+        assert first.read_bytes() == b"first"
+        assert readonly.read_bytes() == b"readonly"
+        assert (old_att / "shot.png").read_bytes() == b"image"
+        assert not dst.parent.exists() and not new_att.parent.exists()
+        assert not list(tmp_path.rglob(".s2o-*"))
+    finally:
+        for path in (readonly, dst / readonly.name):
+            if path.exists():
+                path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_migration_restores_both_directories_even_if_file_rollback_fails(tmp_path, monkeypatch):
+    from s2o import index
+    from s2o.cli import _move_session
+
+    folder = tmp_path / "sessions" / "demo"
+    dst = folder.parent / "Claude" / folder.name
+    folder.mkdir(parents=True)
+    old_att = tmp_path / "images" / "demo"
+    new_att = old_att.parent / "Claude" / old_att.name
+    old_att.mkdir(parents=True)
+    replacement = index.replace_file
+    (folder / "first.md").write_bytes(b"original")
+    (folder / "second.md").write_bytes(b"original")
+
+    def fail_replacement(path, data):
+        if path.name == "second.md" or data == b"original":
+            raise PermissionError(path)
+        replacement(path, data)
+
+    monkeypatch.setattr(index, "replace_file", fail_replacement)
+    with pytest.raises(OSError, match=r"回滚未完成.*first\.md"):
+        _move_session(folder, dst, old_att, new_att, True,
+                      {"first.md": (b"original", b"updated"), "second.md": (b"original", b"updated")})
+    assert (folder / "first.md").read_bytes() == b"updated"
+    assert (folder / "second.md").read_bytes() == b"original"
+    assert old_att.is_dir()
+    assert not dst.parent.exists() and not new_att.parent.exists()
+
+
+def test_migrate_normalizes_links_and_preserves_fenced_code(tmp_path, capsys):
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+    windows_link = r"assets\images/claude-demo\shot.png"
+    note = _write_session_note(sessions / "claude-demo", "originSessionId: demo",
+                               f"![[{windows_link}]]\n\n~~~md\n![[{windows_link}]]\n~~~\n")
+    note.with_suffix(".canvas").write_text(json.dumps({"nodes": [{"type": "file", "file": windows_link}]}))
+    (note.parent / "empty.canvas").write_text('{"nodes": []}')
+    image = tmp_path / "assets" / "images" / "claude-demo" / "shot.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    missing = _write_session_note(sessions / "agy-missing", "originSessionId: agy:miss")
+    missing.with_suffix(".canvas").write_text(json.dumps({
+        "nodes": [{"type": "file", "file": r"assets\images\agy-missing\shot.png"}],
+    }))
+    bad_notes = []
+    for slug, content in (("agy-broken", "{"), ("agy-invalid", '{"nodes": {}}')):
+        broken = _write_session_note(sessions / slug, "originSessionId: agy:bad")
+        broken.with_suffix(".canvas").write_text(content)
+        bad_notes.append(broken)
+    args = ["migrate", "--vault", str(tmp_path), "--subdir", "sessions",
+            "--attachments", r"assets\images", "--no-index"]
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert "agy-missing：缺少本地附件" in error
+    assert "Canvas JSON 无效" in error and "Canvas nodes 必须" in error
+    assert all(path.exists() for path in bad_notes)
+    moved = sessions / "Claude" / "claude-demo" / note.name
+    new_link = "assets/images/Claude/claude-demo/shot.png"
+    assert f"![[{new_link}]]\n\n~~~md\n![[{windows_link}]]" in moved.read_text(encoding="utf-8")
+    assert json.loads(moved.with_suffix(".canvas").read_bytes())["nodes"][0]["file"] == new_link
+    assert (moved.parent / "empty.canvas").read_bytes() == b'{"nodes": []}'
+    assert (tmp_path / new_link).read_bytes() == b"image"
+
+
+def test_migrate_only_rewrites_active_markdown_embeds(tmp_path, capsys):
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+
+    def protected(link):
+        return f"`![[{link}]]` and ``![[{link}]]`` and \\![[{link}]] and `continued\n![[{link}]]`"
+
+    old_link = "_attachments/sessions/claude-live/shot.png"
+    live = _write_session_note(sessions / "claude-live", "originSessionId: live",
+                               f"{protected(old_link)}\n![[{old_link}]]")
+    image = tmp_path / old_link
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    ignored_link = "_attachments/sessions/claude-code/shot.png"
+    ignored = _write_session_note(sessions / "claude-code", "originSessionId: code", protected(ignored_link))
+    original = ignored.read_bytes()
+    assert main(["migrate", "--vault", str(tmp_path), "--subdir", "sessions", "--no-index"]) == 0
+    assert "缺少本地附件" not in capsys.readouterr().err
+    moved = sessions / "Claude"
+    assert (moved / "claude-code" / ignored.name).read_bytes() == original
+    assert (moved / "claude-live" / live.name).read_text(encoding="utf-8").endswith(
+        protected(old_link) + "\n![[_attachments/sessions/Claude/claude-live/shot.png]]"
+    )
+
+
+@pytest.mark.parametrize("attachments", [
+    "sessions/Copilot", "sessions", "sessions/Copilot/flat", "SESSIONS/Copilot",
+])
+def test_import_and_migrate_reject_overlapping_roots(tmp_path, capsys, attachments):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source, sid="same")
+    sessions = tmp_path / "sessions"
+    old = _write_session_note(sessions / "flat", "originSessionId: same\nsource: claude")
+    other = _write_session_note(sessions / "Copilot" / "flat", "originSessionId: other\nsource: copilot")
+    before = {old: old.read_bytes(), other: other.read_bytes()}
+    args = ["--vault", str(tmp_path), "--subdir", "sessions", "--attachments", attachments]
+    assert main(["import", str(source), *args, "--cluster", "time"]) == 1
+    assert main(["migrate", *args]) == 1
+    assert capsys.readouterr().err.count("会话根目录与附件根目录重叠") == 2
+    assert all(path.read_bytes() == data for path, data in before.items())
+    assert not (sessions / "Claude").exists() and not (sessions / "INDEX.md").exists()
+
+
+def test_import_preserves_old_note_with_same_id_and_unknown_source(tmp_path, capsys):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source, sid="same")
+    sessions = tmp_path / "sessions"
+    old = _write_session_note(sessions / "custom", 'originSessionId: "same"', "# User notes")
+    original = old.read_bytes()
+    assert main(["import", str(source), "--vault", str(tmp_path), "--subdir", "sessions",
+                 "--cluster", "time"]) == 0
+    assert "会话 ID 相同，但无法确定来源" in capsys.readouterr().err
+    assert old.read_bytes() == original
+    exported, = (sessions / "Claude").glob("*/*.md")
+    assert exported.parent.name != "custom"
+    assert _read_origin(exported) == "same"
+
+
+def test_export_roots_reject_filesystem_alias_of_existing_ancestor(tmp_path, monkeypatch):
+    import os
+    from s2o.cli import _export_roots
+
+    sessions = tmp_path / "sessions"
+    alias = tmp_path / "alias"
+    sessions.mkdir()
+    alias.mkdir()
+    samefile = os.path.samefile
+
+    def compare(first, second):
+        return {first, second} == {sessions, alias} or samefile(first, second)
+
+    monkeypatch.setattr(os.path, "samefile", compare)
+    with pytest.raises(ValueError, match="会话根目录与附件根目录重叠"):
+        _export_roots(tmp_path, "sessions", "alias/Copilot")
+
+
+@pytest.mark.parametrize("during_commit", [False, True])
+def test_move_session_never_overwrites_empty_destination(tmp_path, monkeypatch, during_commit):
+    from s2o.cli import _move_session
+
+    legacy = _write_session_note(tmp_path / "sessions" / "claude-old", "originSessionId: old")
+    dst = legacy.parent.parent / "Claude" / legacy.parent.name
+    image = tmp_path / "images" / "claude-old" / "shot.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"keep")
+    new_att = image.parent.parent / "Claude" / image.parent.name
+    new_att.parent.mkdir()
+
+    if during_commit:
+        mkdir = Path.mkdir
+
+        def create_competing_target(path, *args, **kwargs):
+            if path == new_att:
+                mkdir(path)
+            return mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", create_competing_target)
+    else:
+        new_att.mkdir()
+
+    before = legacy.read_bytes()
+    with pytest.raises(FileExistsError):
+        _move_session(legacy.parent, dst, image.parent, new_att, True, {})
+    assert list(new_att.iterdir()) == []
+    assert legacy.read_bytes() == before and image.read_bytes() == b"keep"
+    assert not dst.exists()
+
+
+def test_new_import_rolls_back_when_empty_attachment_target_appears(tmp_path, monkeypatch):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source)
+    out = tmp_path / "90-Meta" / "sessions" / "Claude" / "demo"
+    attachment = tmp_path / "_attachments" / "sessions" / "Claude" / "demo"
+    mkdir = Path.mkdir
+
+    def create_competing_target(path, *args, **kwargs):
+        if path == attachment:
+            mkdir(path)
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", create_competing_target)
+    assert main(["import", str(source), "--vault", str(tmp_path), "--cluster", "time",
+                 "--slug", "demo", "--images"]) == 1
+    assert list(attachment.iterdir()) == []
+    assert not out.exists() and not list(tmp_path.rglob(".s2o-*"))
+
+
+def test_exclusive_directory_move_restores_entries_after_partial_failure(tmp_path, monkeypatch):
+    from s2o.cli import _move_directory
+
+    src = tmp_path / "src"
+    src.mkdir()
+    dst = tmp_path / "dst"
+    (src / "first").write_bytes(b"first")
+    (src / "second").write_bytes(b"second")
+    rename = Path.rename
+
+    def fail_second(path, target):
+        if path == src / "second":
+            raise PermissionError(target)
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_second)
+    with pytest.raises(PermissionError):
+        _move_directory(src, dst)
+    assert (src / "first").read_bytes() == b"first"
+    assert (src / "second").read_bytes() == b"second"
+    assert not dst.exists()
+
+
+def test_interrupted_migration_rolls_back_and_can_be_retried(tmp_path, monkeypatch):
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+    slug = "claude-old"
+    old_link = f"_attachments/sessions/{slug}/shot.png"
+    note = _write_session_note(sessions / slug, "originSessionId: old", f"![[{old_link}]]")
+    canvas = note.with_suffix(".canvas")
+    canvas.write_text('{"nodes": []}', encoding="utf-8")
+    image = tmp_path / old_link
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"keep")
+    originals = {path: path.read_bytes() for path in (note, canvas, image)}
+    args = ["migrate", "--vault", str(tmp_path), "--subdir", "sessions"]
+    rename = Path.rename
+    calls = 0
+
+    def interrupt_second_rename(path, target):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt("test interrupt")
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt_second_rename)
+        with pytest.raises(KeyboardInterrupt, match="test interrupt"):
+            main(args)
+    assert all(path.read_bytes() == original for path, original in originals.items())
+    assert not (sessions / "Claude").exists()
+    assert not (sessions / "INDEX.md").exists()
+    assert not (image.parent.parent / "Claude").exists()
+
+    assert main(args) == 0
+    moved = sessions / "Claude" / slug
+    new_link = f"_attachments/sessions/Claude/{slug}/shot.png"
+    assert f"![[{new_link}]]" in (moved / note.name).read_text(encoding="utf-8")
+    assert (moved / canvas.name).read_bytes() == originals[canvas]
+    assert (tmp_path / new_link).read_bytes() == originals[image]
+    assert not note.parent.exists() and not image.parent.exists()
+
+
+def test_rollback_preserves_original_interrupt_if_a_restore_fails(capsys):
+    from s2o.cli import _rollback
+
+    attempted = []
+
+    def fail():
+        raise PermissionError("locked")
+
+    with pytest.raises(KeyboardInterrupt, match="original") as result:
+        try:
+            raise KeyboardInterrupt("original") from ValueError("cause")
+        except BaseException as error:
+            _rollback(error, [("first", fail), ("second", lambda: attempted.append("second"))])
+            raise
+
+    assert isinstance(result.value.__cause__, ValueError)
+    assert attempted == ["second"]
+    assert "回滚未完成" in capsys.readouterr().err
+
+
+def test_unclosed_frontmatter_and_cross_source_matches(tmp_path):
+    from s2o.adapters import claude
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source)
+    _, meta = claude.load(source)
+    identity = f"originSessionId: {meta['session_id']}"
+    sessions = tmp_path / "sessions"
+    unclosed = sessions / "claude-unclosed" / "claude-unclosed.md"
+    unclosed.parent.mkdir(parents=True)
+    unclosed.write_text(f"---\n{identity}\nsource: claude\n# Unclosed", encoding="utf-8")
+    flat = _write_session_note(sessions / "copilot-old", identity)
+    categorized = _write_session_note(sessions / "Copilot" / "INDEX", identity)
+    (sessions / "Copilot" / "INDEX.md").write_text("# An ordinary index", encoding="utf-8")
+    args = ["--vault", str(tmp_path), "--subdir", "sessions"]
+    assert build_index(sessions)["sessions"] == 2
+    assert "[[Copilot/INDEX/INDEX|INDEX]]" in (sessions / "INDEX.md").read_text(encoding="utf-8")
+    assert main(["import", str(source), *args, "--cluster", "time"]) == 0
+    assert all(path.exists() for path in (unclosed, flat, categorized))
+    assert main(["migrate", *args]) == 0
+    assert unclosed.exists()
+    assert (sessions / "Copilot" / "copilot-old" / flat.name).is_file()
+
+
+def test_legacy_folder_with_ordinary_nested_markdown_can_migrate(tmp_path):
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+    old = _write_session_note(sessions / "agy-legacy", "originSessionId: agy:legacy")
+    nested = old.parent / "notes"
+    nested.mkdir()
+    (nested / "ordinary.md").write_text("# Ordinary", encoding="utf-8")
+    assert main(["migrate", "--vault", str(tmp_path), "--subdir", "sessions"]) == 0
+    assert (sessions / "Agy" / old.parent.name / "notes" / "ordinary.md").is_file()
+
+
+def test_cli_rejects_paths_outside_vault_and_missing_index_directory(tmp_path):
+    from s2o.cli import main
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source)
+    args = ["--vault", str(vault), "--subdir", "../outside"]
+    assert main(["import", str(source), *args, "--cluster", "time"]) == 1
+    assert main(["index", *args]) == 1
+    assert main(["migrate", *args]) == 1
+    assert main(["index", "--vault", str(vault)]) == 1
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("junction", [False, pytest.param(True, marks=pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows directory junction"))])
+def test_commands_reject_redirected_vault_components(tmp_path, junction):
+    import subprocess
+    from s2o.cli import main
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    vault = tmp_path / "vault"
+    sessions = vault / "sessions"
+    sessions.mkdir(parents=True)
+    source = tmp_path / "source.jsonl"
+    _tiny_session(source)
+    legacy = _write_session_note(sessions / "claude-old", "originSessionId: claude:old")
+    redirected = sessions / "Claude"
+    try:
+        if junction:
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(redirected), str(outside)],
+                                    capture_output=True)
+            if result.returncode:
+                pytest.skip("Cannot create a directory junction")
+        else:
+            redirected.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Cannot create a directory symlink")
+    args = ["--vault", str(vault), "--subdir", "sessions"]
+    assert main(["import", str(source), *args, "--cluster", "time"]) == 1
+    assert main(["migrate", *args, "--no-index"]) == 1
+    assert main(["index", "--vault", str(vault), "--subdir", "sessions/Claude"]) == 1
+    assert legacy.exists() and not list(outside.iterdir())
+
+
+def test_build_index_refuses_redirected_index_file(tmp_path):
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    original = tmp_path / "original.md"
+    original.write_bytes(b"keep")
+    try:
+        (sessions / "INDEX.md").symlink_to(original)
+    except OSError:
+        pytest.skip("Cannot create a file symlink")
+    with pytest.raises(ValueError, match="INDEX.md"):
+        build_index(sessions)
+    assert main(["index", "--vault", str(tmp_path), "--subdir", "sessions"]) == 1
+    assert original.read_bytes() == b"keep"
 
 
 # ── index:從帶 frontmatter 的 .md 解析標題 ──
@@ -375,6 +1017,7 @@ def test_under_boundary_guard():
     assert _under("/vault/90-Meta/sessions/x", "/vault/90-Meta/sessions")
     assert not _under("/vault/other", "/vault/90-Meta/sessions")
     assert not _under("/etc", "/vault/90-Meta/sessions")
+    assert not _under("/vault/90-Meta/sessions", "/vault/90-Meta/sessions")
 
 
 def test_demote_mixed_fence_not_confused():
@@ -449,7 +1092,7 @@ def test_reimport_keeps_folder_name(tmp_path):
     vault.mkdir()
     _tiny_session(src)
     base = ["import", str(src), "--vault", str(vault), "--source", "claude", "--cluster", "time", "--no-index"]
-    sessions = vault / "90-Meta" / "sessions"
+    sessions = vault / "90-Meta" / "sessions" / "Claude"
 
     assert main(base + ["--slug", "my-stable-name"]) == 0
     # 重匯不給 --slug:沿用既有資料夾名,不因重新分群的新標題改名
@@ -553,7 +1196,8 @@ def test_cluster_incremental_merges_new_steps(monkeypatch):
                              {"name": "丙", "steps": [4]}]
 
 
-def test_cli_reimport_keeps_topics_and_only_clusters_new_steps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_flat", [False, True])
+def test_cli_reimport_keeps_topics_and_only_clusters_new_steps(tmp_path, monkeypatch, legacy_flat):
     from s2o.cli import main
     calls = []
 
@@ -576,10 +1220,21 @@ def test_cli_reimport_keeps_topics_and_only_clusters_new_steps(tmp_path, monkeyp
     base = ["import", str(tmp_path / "s.jsonl"), "--vault", str(vault), "--source", "claude",
             "--no-index", "--lang", "zh-TW", "--slug", "固定名"]
     write(2); assert main(base) == 0
+    sessions = vault / "90-Meta" / "sessions"
+    folder = sessions / "Claude" / "固定名"
+    if legacy_flat:
+        folder.rename(sessions / "固定名")
+        old_attachments = vault / "_attachments" / "sessions" / "固定名"
+        old_attachments.mkdir(parents=True)
+        (old_attachments / "old.png").write_bytes(b"old")
+    base = base[:-2]
     write(3); assert main(base) == 0          # 續寫 1 步
     assert main(base) == 0                    # 沒有新步驟
     assert calls == ["full", "incr"]          # 第三次完全沒呼叫模型
-    md = (vault / "90-Meta" / "sessions" / "固定名" / "固定名.md").read_text(encoding="utf-8")
+    md = (folder / "固定名.md").read_text(encoding="utf-8")
+    if legacy_flat:
+        assert not (sessions / "固定名").exists()
+        assert not old_attachments.exists()
     assert "# 第一次的標題" in md and "原本的主題" in md and "新任務" in md
     assert main(base + ["--recluster"]) == 0 and calls[-1] == "full"
 

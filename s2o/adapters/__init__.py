@@ -1,7 +1,30 @@
 """來源偵測 + 載入。回傳 (records[Claude格式], meta{date,title})。"""
 from __future__ import annotations
 import json
+import re
 from . import agy, claude, codex, copilot
+
+SOURCE_DIRS = {"claude": "Claude", "copilot": "Copilot", "codex": "Codex", "agy": "Agy"}
+_SLUG_SOURCE_RE = re.compile(
+    rf"^(?:\d{{4}}-\d{{2}}(?:-\d{{2}})?-)?({'|'.join(SOURCE_DIRS)})(?:-|$)",
+    re.IGNORECASE,
+)
+
+
+def source_dir(source: str | None) -> str:
+    return SOURCE_DIRS.get((source or "").strip().lower(), "Other")
+
+
+def infer_source(source: str | None = None, origin_id: str | None = None,
+                 slug: str | None = None) -> str | None:
+    key = (source or "").strip().lower()
+    if key in SOURCE_DIRS:
+        return key
+    prefix, sep, _ = (origin_id or "").strip().lower().partition(":")
+    if sep and prefix in SOURCE_DIRS:
+        return prefix
+    match = _SLUG_SOURCE_RE.match((slug or "").strip())
+    return match.group(1).lower() if match else None
 
 
 def detect(src_path) -> str:

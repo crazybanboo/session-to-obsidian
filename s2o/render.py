@@ -227,13 +227,10 @@ def _write_images(steps, groups_idx, attach_abs, noimg):
             origin = im.get("origin", "user")
             prefix = "agent" if origin == "tool" else "shot"
             fn = f"{prefix}_{n[origin]:03d}.{im['ext']}"
-            try:
-                with open(os.path.join(attach_abs, fn), "wb") as f:
-                    f.write(im["data"])
-                out.setdefault(i, []).append(fn)
-                n[origin] += 1
-            except Exception:
-                pass
+            with open(os.path.join(attach_abs, fn), "wb") as f:
+                f.write(im["data"])
+            out.setdefault(i, []).append(fn)
+            n[origin] += 1
     return out, n["user"] + n["tool"]
 
 

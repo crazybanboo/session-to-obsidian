@@ -48,11 +48,15 @@ s2o import <file> --vault ~/Obsidian --cluster time
 
 # Rebuild the index only
 s2o index --vault ~/Obsidian
+
+# Migrate legacy flat sessions into agent subdirectories (preview first with --dry-run)
+s2o migrate --vault ~/Obsidian --dry-run
+s2o migrate --vault ~/Obsidian
 ```
 
 Replace the example paths with your session file and vault. Run `agy conversations list` to find the Antigravity conversation ID.
 
-Source (Claude native / Copilot append-log / Codex rollout / Antigravity SQLite) is auto-detected. Output goes to `<vault>/90-Meta/sessions/<date>-<source>-<title>/` with a `.md` (recap) and `.canvas` (topic-grouped node graph). Set `S2O_VAULT` to skip `--vault`; `S2O_LANG` to set a default language. Re-importing the same session replaces the previous note (deduped by an `originSessionId` stored in frontmatter). When a session has continued since the last import, s2o keeps its folder name and existing topic grouping and only clusters the new steps, so topic names stay stable across syncs; with no new steps it makes no model call at all. Use `--recluster` to re-cluster the whole session, or `--rename` to rename the folder from the new title.
+Source (Claude native / Copilot append-log / Codex rollout / Antigravity SQLite) is auto-detected. Output is organized by agent tool under `<vault>/90-Meta/sessions/<Agent>/<date>-<source>-<title>/` (`Claude/`, `Copilot/`, `Codex/`, `Agy/`) with a `.md` (recap) and `.canvas` (topic-grouped node graph), and a top-level `<vault>/90-Meta/sessions/INDEX.md` grouped by agent and year-month. Extracted images (`--images`) follow the same structure under `<vault>/_attachments/sessions/<Agent>/<slug>/`. Set `S2O_VAULT` to skip `--vault`; `S2O_LANG` to set a default language. Re-importing the same session replaces the previous note and attachments (deduped by an `originSessionId` stored in frontmatter, including legacy flat folders; text-only by default unless `--images` is passed). In the default `--cluster claude_cli` mode, when a session has continued since the last import, s2o keeps its folder name and existing topic grouping and only clusters the new steps, so topic names stay stable across syncs; with no new steps it makes no model call at all. Use `--recluster` to re-cluster the whole session, or `--rename` to rename the folder from the new title. Use `s2o migrate` to move previously exported flat sessions (and their local attachments) into agent subdirectories safely (conflicts and ambiguous paths are skipped without overwriting).
 
 ## How it works
 

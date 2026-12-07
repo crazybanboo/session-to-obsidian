@@ -45,11 +45,15 @@ s2o import <file> --vault ~/Obsidian --cluster time
 
 # 只重建索引
 s2o index --vault ~/Obsidian
+
+# 一键迁移历史扁平目录到各 Agent 子目录（可先用 --dry-run 预览）
+s2o migrate --vault ~/Obsidian --dry-run
+s2o migrate --vault ~/Obsidian
 ```
 
 将示例路径替换为实际的会话文件和笔记库路径。运行 `agy conversations list` 可以找到 Antigravity 会话 ID。
 
-来源（Claude / Copilot / Codex / Antigravity）自动检测。输出到 `<vault>/90-Meta/sessions/<日期>-<来源>-<标题>/`（`.md` + `.canvas`）。`S2O_VAULT` 可省 `--vault`，`S2O_LANG` 设默认语言。重新导入同一场会自动取代旧版（靠 frontmatter 的 `originSessionId` 去重）。场次有续写时，会沿用原本的文件夹名与主题分组、只为新增的步骤分群，主题名不会每次同步都变；没有新步骤就完全不调用模型。要整场重新分群加 `--recluster`，要按新标题改文件夹名加 `--rename`。
+来源（Claude / Copilot / Codex / Antigravity）自动检测。输出按 Agent 工具分类存放到 `<vault>/90-Meta/sessions/<Agent>/<日期>-<来源>-<标题>/`（`Claude/`、`Copilot/`、`Codex/`、`Agy/`，内含 `.md` 与 `.canvas`），并在 `<vault>/90-Meta/sessions/INDEX.md` 按工具与年月汇总索引；开启 `--images` 时附件同步存放到 `<vault>/_attachments/sessions/<Agent>/<slug>/`。`S2O_VAULT` 可省 `--vault`，`S2O_LANG` 设默认语言。重新导入同一场会自动取代旧版笔记与旧附件（靠 frontmatter 的 `originSessionId` 去重，同时兼容清理旧扁平目录；默认纯文本导入，仅在加 `--images` 时重新抽图）。在默认的 `--cluster claude_cli` 模式下，场次有续写时会沿用原本的文件夹名与主题分组、只为新增的步骤分群，主题名不会每次同步都变；没有新步骤就完全不调用模型。要整场重新分群加 `--recluster`，要按新标题改文件夹名加 `--rename`。历史版本平铺导出的旧目录可用 `s2o migrate` 一键安全迁移并更新本地附件链接（遇到目标冲突或路径歧义会自动跳过，缺少本地附件时会保留原链接并给出警告）。
 
 ## 它怎么运作
 
