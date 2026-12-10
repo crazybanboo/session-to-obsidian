@@ -19,7 +19,15 @@ metadata:
   - Windows（PowerShell / cmd）：`python "<skill_dir>/scripts/s2o.py" ...`
   - macOS / Linux：`python3 "<skill_dir>/scripts/s2o.py" ...`
 - **版本确认**：`python "<skill_dir>/scripts/s2o.py" --version`
-- **语义分群依赖**：默认 `--cluster claude_cli` 会调用本机 `claude` CLI（headless，免 API Key）。首次整场分群时，若本机未安装 `claude` 或调用失败，默认会自动退回时间分段（加 `--no-fallback` 可禁止退回并直接报错）；续写重导时若新步骤分群失败，会保留既有主题分组并把新步骤暂归「其他」；若需完全离线执行可直接加 `--cluster time`。
+- **语义分群（Harness 路由规则）**：不要写死使用 Claude Code，按以下规则选择分群执行器：
+  - **用户未提及分群工具时**：始终**新起一个当前主智能体自身的隔离 harness** 来做分群（不污染主会话上下文）：
+    - 当前主智能体是 **Claude Code** → 传 `--cluster claude`（`s2o` 新起 headless `claude -p` 并清理临时会话）。
+    - 当前主智能体是 **Codex** → 传 `--cluster codex`（`s2o` 新起 headless `codex exec --ephemeral`）。
+    - 当前主智能体是 **Antigravity** → 传 `--cluster agy`（`s2o` 新起 headless `agy -p` 并清理临时会话）。
+    - 省略 `--cluster`（默认 `--cluster auto`）时，`s2o` 也会自动探测当前宿主环境对应的主智能体 harness，探测不到时再按本机可用 CLI 依次选用。
+    - 若当前主智能体没有内置 CLI 后端（如 **VS Code Copilot Chat**、Cursor 等），改走两段式：用 `cluster-prompt` 导出提示词 → 主智能体**新起一个隔离 subagent** 产出分群 JSON → 用 `--topics <json>` 回传给 `s2o import`。
+  - **用户明确提及分群工具 / harness 时**（如“用 claude / codex / agy 分群”或“纯时间分段”）：严格按用户指定的传 `--cluster claude|codex|agy|time`；若用户指定的是内置列表之外的其他 harness，则同样走 `cluster-prompt` → 调用该 harness 新起隔离实例 → `--topics <json>` 回传。
+  - **失败保护**：首次整场分群时，若 CLI 调用失败，默认会自动退回时间分段（加 `--no-fallback` 可禁止退回并直接报错）；续写重导时若新步骤分群失败，会保留既有主题分组并把新步骤暂归「其他」；若需完全离线执行可直接加 `--cluster time`。
 
 ## 导入一场 session
 
@@ -41,13 +49,27 @@ metadata:
 
 ### 3. 执行导入
 
+按「语义分群（Harness 路由规则）」决定分群后端：用户未提及时传当前主智能体对应的 `--cluster <claude|codex|agy>`（或省略以使用 `--cluster auto` 自动探测当前宿主 harness）；用户有明确提及时传指定的 harness：
+
 ```bash
-python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vault根目录>"
+python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vault根目录>" --cluster <harness>
+```
+
+若当前主智能体无内置 CLI 后端（例如 Copilot Chat），或用户指定了内置列表之外的 harness，改用两段式外部化分群：
+
+```bash
+# 1) 导出分群提示词（已存在旧笔记时自动生成增量提示词；若提示“没有新步骤”可直接跳到 import）
+python "<skill_dir>/scripts/s2o.py" cluster-prompt "<session文件路径>" --vault "<vault根目录>" -o "<prompt文件>"
+
+# 2) 新起一个隔离的主智能体 subagent（或用户指定的 harness），读取 <prompt文件> 并将纯 JSON 结果写入 <topics.json>
+
+# 3) 传入 --topics 完成渲染与索引更新
+python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vault根目录>" --topics "<topics.json>"
 ```
 
 - 来源自动检测（覆盖 Claude / Copilot / Codex / Antigravity），必要时可用 `--source claude|copilot|codex|agy` 显式指定。
 - 输出到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`：`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别时归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录 → Agent 工具 → 年月三级分组）。
-- **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理早期 1 层扁平目录、2 层 Agent 目录或其他旧项目目录下的旧笔记与旧附件，并将新笔记输出到当前 `<Project>/<Agent>/` 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在默认的 `--cluster claude_cli` 模式下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。
+- **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理早期 1 层扁平目录、2 层 Agent 目录或其他旧项目目录下的旧笔记与旧附件，并将新笔记输出到当前 `<Project>/<Agent>/` 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在语义分群模式（`--cluster auto|claude|codex|agy` 或外部 `--topics`）下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。
 
 ## 常用选项与子命令
 
@@ -55,10 +77,11 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 - `--vault <dir>`：Obsidian Vault 根目录（或设置环境变量 `S2O_VAULT`）。
 - `--lang zh-CN|zh-TW|en`：输出语言（默认 `zh-CN`，或通过环境变量 `S2O_LANG` 指定）。
 - `--source auto|claude|copilot|codex|agy`：来源读取器（默认 `auto`）。
-- `--cluster claude_cli|time`：分群后端；`time` 为纯时间分段（离线/无 `claude` CLI 时使用）。
-- `--model <id>`：指定 `claude_cli` 分群使用的模型。
-- `--timeout <秒>`：`claude_cli` 调用超时秒数（默认 `180`）。
-- `--no-fallback`：整场 `claude_cli` 分群失败时不自动退回时间分段，直接报错退出（不影响续写增量分群失败时保留旧分组并归入「其他」的保护行为）。
+- `--cluster auto|claude|codex|agy|time`：分群后端（默认 `auto`，自动探测当前宿主主智能体 harness，探测不到时按本机可用 CLI 选用；兼容旧别名 `claude_cli` / `codex_cli` / `agy_cli`，亦可通过环境变量 `S2O_CLUSTER` 指定；`time` 为纯时间分段）。
+- `--topics <路径|->`：传入外部（新起的隔离 subagent 或指定 harness）产出的分群 JSON 文件（或 `-` 从 stdin 读取），跳过内置 CLI 调用；续写重导时自动识别增量 JSON 并合并到既有主题分组。
+- `--model <id>`：指定当前选用的 CLI harness 分群模型。
+- `--timeout <秒>`：CLI harness 调用超时秒数（默认 `180`）。
+- `--no-fallback`：整场 CLI harness 分群失败时不自动退回时间分段，直接报错退出（不影响续写增量分群失败时保留旧分组并归入「其他」的保护行为）。
 - `--images`：提取对话中的截图到 `<vault>/_attachments/sessions/<Project>/<Agent>/<slug>/`（默认纯文本，不创建附件目录）。
 - `--subdir <相对路径>`：笔记在 Vault 内的存放根目录（默认 `90-Meta/sessions`，各场会话按项目与工具归入 `<Project>/<Agent>/<slug>/`）。
 - `--attachments <相对路径>`：图片附件在 Vault 内的存放根目录（默认 `_attachments/sessions`，按 `<Project>/<Agent>/<slug>/` 存放）。
@@ -67,6 +90,14 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 - `--recluster`：续写重导时放弃旧分组，对整场重新分群。
 - `--rename`：重导时按新生成的标题重命名文件夹（默认保留旧名以免破坏 wikilink）。
 - `--no-index`：本次导入后暂不重建 `INDEX.md`。
+
+### 导出分群提示词（两段式外部化分群）
+
+```bash
+python "<skill_dir>/scripts/s2o.py" cluster-prompt "<session文件路径>" [--vault "<vault根目录>"] [--lang zh-CN] [-o "<prompt文件>"]
+```
+
+常用选项：`--source`、`--lang`、`--vault`（可选；提供后若命中既有笔记会自动生成增量分群提示词）、`--subdir`、`--recluster`（忽略既有笔记强制生成整场提示词）、`-o/--output`。
 
 ### 仅重建索引
 

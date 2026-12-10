@@ -23,7 +23,7 @@ The first audience is the author's own future self (a tool you keep using); open
 pipx install session-to-obsidian
 ```
 
-Topic clustering calls your **local `claude` CLI** (Claude Code) in headless mode — no API key, uses your existing subscription. No Claude Code? It still works, clustering just degrades to time-slicing (see below).
+Topic clustering defaults to `--cluster auto`, which detects the active host agent harness and spawns a fresh isolated headless process (**Claude Code** `claude`, **Codex CLI** `codex`, or **Antigravity CLI** `agy`), falling back to the first available CLI on `PATH` — no API key, uses your existing subscription. You can also choose a harness explicitly via `--cluster claude|codex|agy` (`claude_cli` remains a backward-compatible alias), or use `s2o cluster-prompt` + `--topics <json>` to delegate clustering to a fresh isolated subagent or custom harness. Without any supported CLI, it still works and degrades to time-slicing (see below).
 
 ## Usage
 
@@ -43,7 +43,15 @@ s2o import "$HOME/.gemini/antigravity-cli/conversations/019ae4c0-1234-7890-8abc-
 # Output language (labels + generated titles). Default: zh-CN
 s2o import <file> --vault ~/Obsidian --lang en
 
-# No LLM — pure time-segmentation (offline / no Claude Code)
+# Pick a specific clustering harness (default: auto = active host harness or first available CLI)
+s2o import <file> --vault ~/Obsidian --cluster codex
+
+# Two-stage external clustering (for hosts without a standalone CLI, e.g., Copilot Chat subagent)
+s2o cluster-prompt <file> --vault ~/Obsidian -o prompt.txt
+# After a fresh isolated subagent / custom harness writes topics.json:
+s2o import <file> --vault ~/Obsidian --topics topics.json
+
+# No LLM — pure time-segmentation (offline / no CLI harness)
 s2o import <file> --vault ~/Obsidian --cluster time
 
 # Rebuild the index only
@@ -56,7 +64,7 @@ s2o migrate --vault ~/Obsidian
 
 Replace the example paths with your session file and vault. Run `agy conversations list` to find the Antigravity conversation ID.
 
-Source (Claude native / Copilot append-log / Codex rollout / Antigravity SQLite) is auto-detected. Output is organized by project and agent tool under `<vault>/90-Meta/sessions/<Project>/<Agent>/<date>-<source>-<title>/` (`<Project>` prefers the Git repository name, falls back to the workspace folder name or `Other`, and can be overridden with `--project`; `<Agent>` is `Claude/`, `Copilot/`, `Codex/`, or `Agy/`), containing a `.md` (recap) and `.canvas` (topic-grouped node graph), plus a top-level `<vault>/90-Meta/sessions/INDEX.md` grouped by project, agent, and year-month. Extracted images (`--images`, off by default) follow the same structure under `<vault>/_attachments/sessions/<Project>/<Agent>/<slug>/`. Set `S2O_VAULT` to skip `--vault`; `S2O_LANG` to set a default language. Re-importing the same session replaces the previous note and attachments (deduped by an `originSessionId` stored in frontmatter across legacy 1-level, 2-level, and 3-level folders; text-only by default unless `--images` is passed). In the default `--cluster claude_cli` mode, when a session has continued since the last import, s2o keeps its folder name and existing topic grouping and only clusters the new steps, so topic names stay stable across syncs; with no new steps it makes no model call at all. Use `--recluster` to re-cluster the whole session, or `--rename` to rename the folder from the new title. Use `s2o migrate` to move previously exported flat or agent-only sessions (and their local attachments) into `<Project>/<Agent>/` subdirectories safely, automatically looking up local source sessions (`~/.codex`, `~/.gemini/antigravity-cli`, `~/.claude`, and VS Code `workspaceStorage`) to backfill `project` metadata. Notes whose project cannot be resolved default to `Other/<Agent>/<slug>/` without writing `project: "Other"` into frontmatter (use `--skip-unknown-project` to keep them in place, or `--no-lookup` to skip local lookup; conflicts, mixed-ownership folders, and ambiguous paths are skipped without overwriting).
+Source (Claude native / Copilot append-log / Codex rollout / Antigravity SQLite) is auto-detected. Output is organized by project and agent tool under `<vault>/90-Meta/sessions/<Project>/<Agent>/<date>-<source>-<title>/` (`<Project>` prefers the Git repository name, falls back to the workspace folder name or `Other`, and can be overridden with `--project`; `<Agent>` is `Claude/`, `Copilot/`, `Codex/`, or `Agy/`), containing a `.md` (recap) and `.canvas` (topic-grouped node graph), plus a top-level `<vault>/90-Meta/sessions/INDEX.md` grouped by project, agent, and year-month. Extracted images (`--images`, off by default) follow the same structure under `<vault>/_attachments/sessions/<Project>/<Agent>/<slug>/`. Set `S2O_VAULT` to skip `--vault`, `S2O_LANG` to set a default language, and `S2O_CLUSTER` to set a default clustering backend. Re-importing the same session replaces the previous note and attachments (deduped by an `originSessionId` stored in frontmatter across legacy 1-level, 2-level, and 3-level folders; text-only by default unless `--images` is passed). In semantic clustering mode (`--cluster auto|claude|codex|agy` or external `--topics`), when a session has continued since the last import, s2o keeps its folder name and existing topic grouping and only clusters the new steps, so topic names stay stable across syncs; with no new steps it makes no model call at all. Use `--recluster` to re-cluster the whole session, or `--rename` to rename the folder from the new title. Use `s2o migrate` to move previously exported flat or agent-only sessions (and their local attachments) into `<Project>/<Agent>/` subdirectories safely, automatically looking up local source sessions (`~/.codex`, `~/.gemini/antigravity-cli`, `~/.claude`, and VS Code `workspaceStorage`) to backfill `project` metadata. Notes whose project cannot be resolved default to `Other/<Agent>/<slug>/` without writing `project: "Other"` into frontmatter (use `--skip-unknown-project` to keep them in place, or `--no-lookup` to skip local lookup; conflicts, mixed-ownership folders, and ambiguous paths are skipped without overwriting).
 
 ## How it works
 
@@ -69,7 +77,7 @@ Clustering only feeds the LLM **the ask list + each step's touched filenames + t
 
 ## Limitations
 
-- **Topic clustering needs the local `claude` CLI** (Claude Code). Without it, use `--cluster time`.
+- **Topic clustering needs an agent harness** (built-in headless CLIs: `claude`, `codex`, `agy`; or external `cluster-prompt` + `--topics` with an isolated subagent). Without one, it falls back to `--cluster time`.
 - Images are not extracted by default (`--images` to enable). By Obsidian convention images live under `_attachments/` (gitignore them; sync via Syncthing to avoid bloating git).
 - Codex and Antigravity are read from their private on-disk formats (Codex rollout JSONL, Antigravity protobuf-in-SQLite). If an upstream CLI changes the format, the adapter may need an update; `--source codex|agy` can force the right reader.
 - Topic names / titles are LLM-generated; quality depends on the model. Re-run a single session to regenerate.

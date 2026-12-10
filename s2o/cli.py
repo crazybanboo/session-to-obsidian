@@ -1,6 +1,7 @@
-"""s2o CLI:把一場 Claude Code / Copilot / Codex / Antigravity session 匯入 Obsidian。
+"""s2o CLI:把一场 Claude Code / Copilot / Codex / Antigravity session 导入 Obsidian。
 
-  s2o import <file> --vault <vault根> [--lang en|zh-TW] [--cluster claude_cli|time] ...
+  s2o import <file> --vault <vault根> [--lang en|zh-TW] [--cluster auto|claude|codex|agy|time] [--topics <json>] ...
+  s2o cluster-prompt <file> [--vault <vault根>] [--lang en|zh-TW] [-o <prompt.txt>]
   s2o index --vault <vault根>
 """
 from __future__ import annotations
@@ -334,6 +335,75 @@ def _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
                 shutil.rmtree(stage)
 
 
+def _load_session_steps(file_path: str, source_opt: str, *, with_images: bool = False):
+    records, meta = adapters.load(file_path, source_opt)
+    steps = parse.parse_records(records, with_images=with_images)
+    origin_id = (meta.get("session_id") or os.path.splitext(os.path.basename(file_path))[0]).strip()
+    source = meta.get("source", "session")
+    legacy_id = None
+    if source in ("codex", "agy"):
+        legacy_id = origin_id
+        origin_id = f"{source}:{origin_id}"
+    return steps, meta, origin_id, source, legacy_id
+
+
+def _load_topics_input(topics_arg: str) -> dict:
+    if topics_arg == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(topics_arg).read_text(encoding="utf-8")
+    return clustermod._extract_json(raw)
+
+
+def cmd_cluster_prompt(a) -> int:
+    if not os.path.isfile(a.file):
+        print(f"找不到 session 文件：{a.file}", file=sys.stderr)
+        return 1
+    if a.vault is not None and not os.path.isdir(a.vault):
+        print(f"--vault 不是有效目录：{a.vault}", file=sys.stderr)
+        return 1
+    try:
+        steps, _meta, origin_id, source, legacy_id = _load_session_steps(
+            a.file, a.source, with_images=False,
+        )
+    except Exception as e:
+        print(f"读取/解析失败（{a.source}）：{e}", file=sys.stderr)
+        return 1
+    if not steps:
+        print("没有可导入的步骤（空 session？）", file=sys.stderr)
+        return 1
+
+    prev = None
+    if a.vault and not a.recluster:
+        try:
+            sessions_dir = indexmod.checked_vault_path(Path(a.vault), Path(a.vault) / a.subdir)
+            matches, _ = _matching_sessions(sessions_dir, origin_id, source, legacy_id)
+            prev = _previous_clustering(matches, steps)
+        except (OSError, ValueError) as error:
+            print(f"读取既有笔记失败：{error}", file=sys.stderr)
+            return 1
+
+    if prev:
+        prompt = clustermod.build_incremental_prompt(steps, prev, lang=a.lang)
+        if prompt is None:
+            print("没有新步骤，无需重新分群，可直接运行 s2o import（不会调用模型）", file=sys.stderr)
+            return 0
+    else:
+        prompt = clustermod.build_prompt(steps, lang=a.lang)
+
+    if a.output:
+        try:
+            out_path = Path(a.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(prompt, encoding="utf-8")
+        except OSError as error:
+            print(f"写入 prompt 失败：{error}", file=sys.stderr)
+            return 1
+    else:
+        sys.stdout.write(prompt + "\n")
+    return 0
+
+
 def cmd_import(a) -> int:
     if not os.path.isfile(a.file):
         print(f"找不到 session 文件：{a.file}", file=sys.stderr)
@@ -342,7 +412,9 @@ def cmd_import(a) -> int:
         print(f"--vault 不是有效目录：{a.vault}", file=sys.stderr)
         return 1
     try:
-        records, meta = adapters.load(a.file, a.source)
+        steps, meta, origin_id, source, legacy_id = _load_session_steps(
+            a.file, a.source, with_images=a.images,
+        )
     except Exception as e:
         print(f"读取/解析失败（{a.source}）：{e}", file=sys.stderr)
         return 1
@@ -353,17 +425,10 @@ def cmd_import(a) -> int:
             return 1
     else:
         project = adapters.project_dir(meta.get("project"))
-    steps = parse.parse_records(records, with_images=a.images)
     if not steps:
         print("没有可导入的步骤（空 session？）", file=sys.stderr)
         return 1
 
-    origin_id = (meta.get("session_id") or os.path.splitext(os.path.basename(a.file))[0]).strip()
-    source = meta.get("source", "session")
-    legacy_id = None
-    if source in ("codex", "agy"):
-        legacy_id = origin_id
-        origin_id = f"{source}:{origin_id}"
     try:
         sessions_dir, attachment_root = _export_roots(a.vault, a.subdir, a.attachments)
         if not a.no_index:
@@ -372,31 +437,63 @@ def cmd_import(a) -> int:
     except (OSError, ValueError) as error:
         print(f"导入失败：{error}", file=sys.stderr)
         return 1
-    backend = a.cluster
+
     clustering = None
-    # 續寫的場次:沿用舊分組,只替新步驟分群,主題名才不會每次同步都整批改掉
-    if backend == "claude_cli" and not a.recluster:
-        prev = _previous_clustering(matches, steps)
-        if prev:
-            try:
-                clustering, n_new = clustermod.cluster_incremental(
-                    steps, prev, model=a.model, timeout=a.timeout, lang=a.lang)
-                print("  （沿用既有分组；" + (f"只替 {n_new} 个新步骤分群）" if n_new
-                                           else "没有新步骤，未调用模型）"))
-            except clustermod.ClusterError as e:
-                clustering, _ = clustermod.cluster_incremental(steps, prev, lang=a.lang, use_model=False)
-                print(f"⚠ 新步骤分群失败：{e}\n  → 沿用既有分组，新步骤先归「其他」", file=sys.stderr)
-    if clustering is None:
+    used_backend = clustermod.normalize_backend(a.cluster)
+    if a.topics:
         try:
-            clustering = clustermod.cluster(steps, backend=backend, model=a.model,
-                                            timeout=a.timeout, lang=a.lang)
-        except clustermod.ClusterError as e:
-            if backend == "claude_cli" and not a.no_fallback:
-                print(f"⚠ 分群（{backend}）失败：{e}\n  → 退回时间分段（--cluster time）", file=sys.stderr)
+            external = _load_topics_input(a.topics)
+        except (OSError, UnicodeError) as error:
+            print(f"读取 --topics 失败：{error}", file=sys.stderr)
+            return 1
+        except clustermod.ClusterError as error:
+            print(f"解析 --topics 失败：{error}", file=sys.stderr)
+            return 2
+        prev = None if a.recluster else _previous_clustering(matches, steps)
+        if prev and clustermod.is_incremental_result(external, prev):
+            clustering, n_new = clustermod.merge_incremental(steps, prev, external, lang=a.lang)
+            print("  （沿用既有分组；" + (f"按外部 --topics 合并 {n_new} 个新步骤）" if n_new
+                                       else "没有新步骤）"))
+        else:
+            clustering = clustermod.normalize(external, steps, lang=a.lang)
+        used_backend = "topics"
+    else:
+        requested = used_backend
+        # 续写的场次:沿用旧分组,只替新步骤分群,主题名才不会每次同步都整批改掉
+        if requested != "time" and not a.recluster:
+            prev = _previous_clustering(matches, steps)
+            if prev:
+                if prev["n"] >= len(steps):
+                    clustering, _ = clustermod.merge_incremental(steps, prev, None, lang=a.lang)
+                    print("  （沿用既有分组；没有新步骤，未调用模型）")
+                else:
+                    try:
+                        resolved = clustermod.resolve_backend(requested)
+                        used_backend = resolved
+                        clustering, n_new = clustermod.cluster_incremental(
+                            steps, prev, backend=resolved, model=a.model, timeout=a.timeout, lang=a.lang)
+                        print(f"  （沿用既有分组；只替 {n_new} 个新步骤分群）")
+                    except clustermod.ClusterError as e:
+                        clustering, _ = clustermod.merge_incremental(steps, prev, None, lang=a.lang)
+                        print(f"⚠ 新步骤分群失败：{e}\n  → 沿用既有分组，新步骤先归「其他」", file=sys.stderr)
+        if clustering is None:
+            if requested == "time":
                 clustering = clustermod.cluster(steps, backend="time", lang=a.lang)
+                used_backend = "time"
             else:
-                print(f"分群失败：{e}", file=sys.stderr)
-                return 2
+                try:
+                    resolved = clustermod.resolve_backend(requested)
+                    used_backend = resolved
+                    clustering = clustermod.cluster(steps, backend=resolved, model=a.model,
+                                                    timeout=a.timeout, lang=a.lang)
+                except clustermod.ClusterError as e:
+                    if not a.no_fallback:
+                        print(f"⚠ 分群（{used_backend}）失败：{e}\n  → 退回时间分段（--cluster time）", file=sys.stderr)
+                        clustering = clustermod.cluster(steps, backend="time", lang=a.lang)
+                        used_backend = "time"
+                    else:
+                        print(f"分群失败：{e}", file=sys.stderr)
+                        return 2
 
     title = clustering["title"]
     # 重匯預設沿用既有資料夾名:重新分群會產生新標題,跟著改名會讓 wikilink 與外部引用全部失效。
@@ -438,7 +535,7 @@ def cmd_import(a) -> int:
         print(f"  （取代同源旧版：{', '.join(removed)}）")
     print(f"✓ {project}/{agent_dir}/{slug}")
     print(f"  {stats['steps']} steps · {stats['topics']} topics · {stats['images']} img · "
-          f"{backend} · {a.lang} · {title}")
+          f"{used_backend} · {a.lang} · {title}")
 
     if not a.no_index:
         return cmd_index(a)
@@ -742,12 +839,13 @@ def main(argv=None) -> int:
             pass
     env_vault = os.environ.get("S2O_VAULT")
     env_lang = os.environ.get("S2O_LANG", i18n.DEFAULT_LANG)
+    env_cluster = os.environ.get("S2O_CLUSTER") or "auto"
     p = argparse.ArgumentParser(prog="s2o", description="Claude Code / Copilot / Codex / Antigravity session → Obsidian topic recap")
     p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def common(sp):
-        sp.add_argument("--vault", default=env_vault, required=env_vault is None,
+    def common(sp, *, require_vault: bool = True):
+        sp.add_argument("--vault", default=env_vault, required=require_vault and env_vault is None,
                         help="Obsidian vault root (or set env S2O_VAULT)")
         sp.add_argument("--subdir", default="90-Meta/sessions", help="where sessions live (vault-relative)")
         sp.add_argument("--lang", default=env_lang, choices=i18n.LANGS,
@@ -758,11 +856,13 @@ def main(argv=None) -> int:
     common(pi)
     pi.add_argument("--source", default="auto",
                     choices=["auto", "claude", "copilot", "codex", "agy"])
-    pi.add_argument("--cluster", default="claude_cli", choices=["claude_cli", "time"],
-                    help="clustering backend (claude_cli = host Claude headless; time = time-segment fallback)")
-    pi.add_argument("--model", default=None, help="model for claude_cli backend (default: your CC setting)")
-    pi.add_argument("--timeout", type=int, default=180, help="claude_cli timeout seconds")
-    pi.add_argument("--no-fallback", action="store_true", help="don't fall back to time on claude_cli failure")
+    pi.add_argument("--cluster", default=env_cluster, choices=list(clustermod.CLUSTER_CHOICES),
+                    help="clustering backend: auto (host harness or first available CLI), claude (alias claude_cli), codex, agy, or time")
+    pi.add_argument("--topics", default=None,
+                    help="pre-computed clustering JSON path (or '-' for stdin); skips CLI harness call")
+    pi.add_argument("--model", default=None, help="model for the selected CLI harness backend")
+    pi.add_argument("--timeout", type=int, default=180, help="CLI harness timeout seconds")
+    pi.add_argument("--no-fallback", action="store_true", help="don't fall back to time on CLI harness failure")
     pi.add_argument("--attachments", default="_attachments/sessions", help="where images go (vault-relative)")
     pi.add_argument("--images", action="store_true", help="extract screenshots (default: text-only)")
     pi.add_argument("--slug", default=None, help="override auto name (<date>-<source>-<title>)")
@@ -773,6 +873,16 @@ def main(argv=None) -> int:
                     help="on re-import, rename the folder from the new title (default: keep the existing name)")
     pi.add_argument("--no-index", action="store_true", help="don't rebuild INDEX.md after import")
     pi.set_defaults(func=cmd_import)
+
+    pp = sub.add_parser("cluster-prompt", help="export clustering prompt for an external subagent or custom harness")
+    pp.add_argument("file", help="session file (Claude/Copilot/Codex jsonl, or Antigravity .db)")
+    common(pp, require_vault=False)
+    pp.add_argument("--source", default="auto",
+                    choices=["auto", "claude", "copilot", "codex", "agy"])
+    pp.add_argument("--recluster", action="store_true",
+                    help="generate full clustering prompt even if an existing note is found")
+    pp.add_argument("-o", "--output", default=None, help="write prompt to file instead of stdout")
+    pp.set_defaults(func=cmd_cluster_prompt)
 
     px = sub.add_parser("index", help="rebuild INDEX.md")
     common(px)

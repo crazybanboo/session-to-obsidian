@@ -20,7 +20,7 @@ AI coding 一场 session 常常一次解好几件事（修个 bug、顺手改 UI
 pipx install session-to-obsidian
 ```
 
-语义分群默认调用你**本机的 `claude` CLI**（Claude Code）——零 API 密钥、用你现有订阅。没装 Claude Code 也能用，分群退化为时间分段。
+语义分群默认使用 `--cluster auto`：优先自动探测当前宿主智能体 harness 并新起一个隔离的 headless 进程（支持 **Claude Code** `claude`、**Codex CLI** `codex`、**Antigravity CLI** `agy`），探测不到时按本机可用 CLI 依次选用——零额外 API 密钥、直接用你现有订阅。也可以显式指定 `--cluster claude|codex|agy`（兼容旧名 `claude_cli`），或用 `s2o cluster-prompt` + `--topics <json>` 交由任意隔离 subagent / 自定义 harness 分群。本机无可用 CLI 时也能正常导出，分群自动退化为时间分段。
 
 ## 用法
 
@@ -40,7 +40,15 @@ s2o import "$HOME/.gemini/antigravity-cli/conversations/019ae4c0-1234-7890-8abc-
 # 输出语言（标签 + 生成的标题），默认 zh-CN
 s2o import <file> --vault ~/Obsidian --lang en
 
-# 不靠 LLM，纯时间分段（离线 / 无 Claude Code）
+# 指定分群 harness（默认 auto 自动选用当前主智能体 harness 或本机可用 CLI）
+s2o import <file> --vault ~/Obsidian --cluster codex
+
+# 两段式外部化分群（适合无独立 CLI 的宿主，如 Copilot Chat 新起 subagent）
+s2o cluster-prompt <file> --vault ~/Obsidian -o prompt.txt
+# 由新起的隔离 subagent / 自定义 harness 按 prompt.txt 生成 topics.json 后：
+s2o import <file> --vault ~/Obsidian --topics topics.json
+
+# 不靠 LLM，纯时间分段（离线 / 无可用 CLI）
 s2o import <file> --vault ~/Obsidian --cluster time
 
 # 只重建索引
@@ -53,7 +61,7 @@ s2o migrate --vault ~/Obsidian
 
 将示例路径替换为实际的会话文件和笔记库路径。运行 `agy conversations list` 可以找到 Antigravity 会话 ID。
 
-来源（Claude / Copilot / Codex / Antigravity）自动检测。输出按项目目录与 Agent 工具两级分类存放到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 为 `Claude/`、`Copilot/`、`Codex/`、`Agy/`，内含 `.md` 与 `.canvas`），并在 `<vault>/90-Meta/sessions/INDEX.md` 按项目、工具与年月三级汇总索引；仅在开启 `--images` 时创建附件目录 `<vault>/_attachments/sessions/<Project>/<Agent>/<slug>/`。`S2O_VAULT` 可省 `--vault`，`S2O_LANG` 设默认语言。重新导入同一场会自动取代旧版笔记与旧附件（靠 frontmatter 的 `originSessionId` 去重，同时兼容清理旧 1 层扁平、旧 2 层 Agent 及旧项目目录；默认纯文本导入，仅在加 `--images` 时重新抽图）。在默认的 `--cluster claude_cli` 模式下，场次有续写时会沿用原本的文件夹名与主题分组、只为新增的步骤分群，主题名不会每次同步都变；没有新步骤就完全不调用模型。要整场重新分群加 `--recluster`，要按新标题改文件夹名加 `--rename`。历史版本导出的旧目录可用 `s2o migrate` 一键安全迁移并更新本地附件链接，自动按 `originSessionId` 反查本机默认会话目录（`~/.codex`、`~/.gemini/antigravity-cli`、`~/.claude`、VS Code `workspaceStorage`）补齐项目目录并回填 `project` frontmatter；未查到项目的旧笔记默认归入 `Other/<Agent>/<slug>/` 且不强写 `project: "Other"`（可用 `--skip-unknown-project` 保留原位，或 `--no-lookup` 关闭本机反查；遇到目标冲突、混合多会话目录或路径歧义会自动跳过，缺少本地附件时会保留原链接并给出警告）。
+来源（Claude / Copilot / Codex / Antigravity）自动检测。输出按项目目录与 Agent 工具两级分类存放到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 为 `Claude/`、`Copilot/`、`Codex/`、`Agy/`，内含 `.md` 与 `.canvas`），并在 `<vault>/90-Meta/sessions/INDEX.md` 按项目、工具与年月三级汇总索引；仅在开启 `--images` 时创建附件目录 `<vault>/_attachments/sessions/<Project>/<Agent>/<slug>/`。`S2O_VAULT` 可省 `--vault`，`S2O_LANG` 设默认语言，`S2O_CLUSTER` 设默认分群后端。重新导入同一场会自动取代旧版笔记与旧附件（靠 frontmatter 的 `originSessionId` 去重，同时兼容清理旧 1 层扁平、旧 2 层 Agent 及旧项目目录；默认纯文本导入，仅在加 `--images` 时重新抽图）。在默认的语义分群模式（`--cluster auto|claude|codex|agy` 或外部 `--topics`）下，场次有续写时会沿用原本的文件夹名与主题分组、只为新增的步骤分群，主题名不会每次同步都变；没有新步骤就完全不调用模型。要整场重新分群加 `--recluster`，要按新标题改文件夹名加 `--rename`。历史版本导出的旧目录可用 `s2o migrate` 一键安全迁移并更新本地附件链接，自动按 `originSessionId` 反查本机默认会话目录（`~/.codex`、`~/.gemini/antigravity-cli`、`~/.claude`、VS Code `workspaceStorage`）补齐项目目录并回填 `project` frontmatter；未查到项目的旧笔记默认归入 `Other/<Agent>/<slug>/` 且不强写 `project: "Other"`（可用 `--skip-unknown-project` 保留原位，或 `--no-lookup` 关闭本机反查；遇到目标冲突、混合多会话目录或路径歧义会自动跳过，缺少本地附件时会保留原链接并给出警告）。
 
 ## 它怎么运作
 
@@ -65,7 +73,7 @@ s2o migrate --vault ~/Obsidian
 
 ## 限制
 
-- **语义分群需要本机 `claude` CLI**（Claude Code）。没有就 `--cluster time`。
+- **语义分群依赖可用的 agent harness**（内置支持 `claude`、`codex`、`agy` 无头 CLI，或通过 `cluster-prompt` + `--topics` 接入任意隔离 subagent）。离线或无可用 CLI 时会自动退回 `--cluster time`。
 - 图片默认不抽（`--images` 开启）；图走 `_attachments/`（自行 gitignore + Syncthing，避免 git 变肥）。
 - Codex / Antigravity 直接读其私有磁盘格式（Codex rollout JSONL、Antigravity 的 protobuf-in-SQLite）。上游 CLI 改格式时 adapter 可能需跟着更新；可用 `--source codex|agy` 指定读取器。
 - 主题命名/标题由 LLM 生成，质量视模型而定；不满意可重跑单场。

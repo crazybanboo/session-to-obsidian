@@ -1758,9 +1758,9 @@ def test_load_previous_roundtrip_and_rejects(tmp_path):
 def test_cluster_incremental_no_new_steps_skips_model(monkeypatch):
     def boom(*a, **k):
         raise AssertionError("沒有新步驟不該呼叫模型")
-    monkeypatch.setattr(clustermod, "_run_claude", boom)
+    monkeypatch.setattr(clustermod, "_run_harness", boom)
     prev = {"title": "T", "n": 2, "topics": [{"name": "甲", "steps": [1, 2]}]}
-    out, n_new = clustermod.cluster_incremental(_steps("q1", "q2"), prev, lang="zh-TW")
+    out, n_new = clustermod.cluster_incremental(_steps("q1", "q2"), prev, backend="claude", lang="zh-TW")
     assert n_new == 0 and out["topics"] == [{"name": "甲", "steps": [1, 2]}]
 
 
@@ -1774,7 +1774,9 @@ def test_cluster_incremental_merges_new_steps(monkeypatch):
     monkeypatch.setattr(clustermod, "_run_claude", fake)
     prev = {"title": "T", "n": 2, "topics": [{"name": "甲", "steps": [1]},
                                              {"name": "其他 / 未分類", "steps": [2]}]}
-    out, n_new = clustermod.cluster_incremental(_steps("q1", "q2", "q3", "q4", "q5"), prev, lang="zh-TW")
+    out, n_new = clustermod.cluster_incremental(
+        _steps("q1", "q2", "q3", "q4", "q5"), prev, backend="claude", lang="zh-TW",
+    )
     assert n_new == 3 and "existing_topics" in seen["prompt"]
     assert out["title"] == "T"
     assert out["topics"] == [{"name": "甲", "steps": [1, 3]},
@@ -1804,7 +1806,7 @@ def test_cli_reimport_keeps_topics_and_only_clusters_new_steps(tmp_path, monkeyp
 
     vault = tmp_path / "v"; vault.mkdir()
     base = ["import", str(tmp_path / "s.jsonl"), "--vault", str(vault), "--source", "claude",
-            "--no-index", "--lang", "zh-TW", "--slug", "固定名"]
+            "--cluster", "claude_cli", "--no-index", "--lang", "zh-TW", "--slug", "固定名"]
     write(2); assert main(base) == 0
     sessions = vault / "90-Meta" / "sessions"
     folder = sessions / "Other" / "Claude" / "固定名"
@@ -1895,3 +1897,254 @@ def test_render_escapes_html_tags_and_preserves_load_previous(tmp_path):
     legacy_md = md.replace("\\<msg>", "<msg>").replace("\\<n>", "<n>")
     prev_legacy = clustermod.load_previous(legacy_md, steps)
     assert prev_legacy is not None and prev_legacy["n"] == 2
+
+
+# ── 多 harness 分群探测、执行与外部 --topics 两段式流程 ──
+@pytest.mark.parametrize(("env", "expected"), [
+    ({"CLAUDECODE": "1"}, "claude"),
+    ({"CLAUDE_CODE_ENTRYPOINT": "cli"}, "claude"),
+    ({"CODEX_THREAD_ID": "th-123"}, "codex"),
+    ({"CODEX_SANDBOX": "workspace-write"}, "codex"),
+    ({"ANTIGRAVITY_AGENT": "1"}, "agy"),
+    ({"ANTIGRAVITY_CONVERSATION_ID": "conv-1"}, "agy"),
+    ({"ORCA_ACP_DIRECT_MCP_AGENT": "antigravity"}, "agy"),
+    ({"ORCA_ACP_DIRECT_MCP_AGENT": "codex"}, "codex"),
+    ({"ORCA_ACP_DIRECT_MCP_AGENT": "claude-code"}, "claude"),
+    ({}, None),
+])
+def test_detect_host_harness(env, expected):
+    assert clustermod.detect_host_harness(env) == expected
+
+
+def test_resolve_backend_prefers_host_and_falls_back(tmp_path, monkeypatch):
+    # 明确指定与别名
+    assert clustermod.resolve_backend("claude_cli") == "claude"
+    assert clustermod.resolve_backend("codex_cli") == "codex"
+    assert clustermod.resolve_backend("agy_cli") == "agy"
+    assert clustermod.resolve_backend("time") == "time"
+
+    # 同时装有 claude / codex / agy 时，auto 优先使用当前主智能体 harness
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: f"/bin/{name}")
+    assert clustermod.resolve_backend("auto", env={"CODEX_THREAD_ID": "1"}) == "codex"
+    assert clustermod.resolve_backend("auto", env={"ANTIGRAVITY_AGENT": "1"}) == "agy"
+    assert clustermod.resolve_backend("auto", env={"CLAUDECODE": "1"}) == "claude"
+    # 独立终端环境无宿主变量时，选用首个可用 CLI
+    assert clustermod.resolve_backend("auto", env={}) == "claude"
+
+    # 当前宿主 CLI 未在 PATH，但 ANTIGRAVITY_AGENTAPI_EXE 指向存在的可执行文件
+    fake_agy = tmp_path / "agy.exe"
+    fake_agy.write_bytes(b"")
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: "/bin/claude" if name == "claude" else None)
+    assert clustermod.resolve_backend(
+        "auto", env={"ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_AGENTAPI_EXE": str(fake_agy)},
+    ) == "agy"
+
+    # 宿主 CLI 缺失时退回本机其他可用 CLI
+    assert clustermod.resolve_backend("auto", env={"CODEX_THREAD_ID": "1"}) == "claude"
+
+    # 全部缺失时抛出 ClusterError
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: None)
+    with pytest.raises(ClusterError, match="找不到可用的分群 CLI harness"):
+        clustermod.resolve_backend("auto", env={})
+    with pytest.raises(ClusterError, match="检测到当前主智能体为 codex"):
+        clustermod.resolve_backend("auto", env={"CODEX_THREAD_ID": "1"})
+
+
+def test_run_claude_strips_nested_session_env(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(args, **kw):
+        seen["args"] = args
+        seen["env"] = kw["env"]
+        return type("R", (), {"returncode": 0, "stdout": '{"title":"T","topics":[]}', "stderr": ""})()
+
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: "/bin/claude")
+    monkeypatch.setattr(clustermod.subprocess, "run", fake_run)
+    monkeypatch.setattr(clustermod.tempfile, "mkdtemp", lambda **kw: str(tmp_path))
+    monkeypatch.setattr(clustermod, "_cleanup_cluster_sessions", lambda path: None)
+
+    out = clustermod._run_claude("hello", "sonnet", 30)
+    assert out == {"title": "T", "topics": []}
+    assert seen["args"] == ["/bin/claude", "-p", "--output-format", "text", "--model", "sonnet"]
+    assert "CLAUDECODE" not in seen["env"]
+    assert "CLAUDE_CODE_ENTRYPOINT" not in seen["env"]
+
+
+def test_run_codex_writes_last_message_and_cleans_env(tmp_path, monkeypatch):
+    seen = {}
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def fake_run(args, **kw):
+        seen["args"] = args
+        seen["input"] = kw["input"]
+        seen["env"] = kw["env"]
+        out_path = Path(args[args.index("-o") + 1])
+        out_path.write_text('{"title":"Codex 主题","topics":[{"name":"甲","steps":[1]}]}', encoding="utf-8")
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "th-old")
+    monkeypatch.setenv("CODEX_HOME", "/keep-me")
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: "C:/bin/codex.CMD")
+    monkeypatch.setattr(clustermod.subprocess, "run", fake_run)
+    monkeypatch.setattr(clustermod.tempfile, "mkdtemp", lambda **kw: str(work))
+
+    out = clustermod._run_codex("prompt text", "gpt-5", 45)
+    assert out == {"title": "Codex 主题", "topics": [{"name": "甲", "steps": [1]}]}
+    assert "--ephemeral" in seen["args"] and "--skip-git-repo-check" in seen["args"]
+    assert "-m" in seen["args"] and "gpt-5" in seen["args"] and seen["args"][-1] == "-"
+    assert seen["input"] == "prompt text"
+    assert "CODEX_THREAD_ID" not in seen["env"] and seen["env"]["CODEX_HOME"] == "/keep-me"
+    assert not work.exists()
+
+
+def test_run_agy_parses_json_response_cleans_db_and_handles_large_prompt(tmp_path, monkeypatch):
+    conv_dir = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
+    conv_dir.mkdir(parents=True)
+    monkeypatch.setattr(clustermod.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("ANTIGRAVITY_AGENT", "1")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "parent-conv")
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: "/bin/agy")
+
+    seen_calls = []
+
+    def fake_run(args, **kw):
+        cwd = Path(kw["cwd"])
+        prompt_file = cwd / "cluster_prompt.txt"
+        seen_calls.append({
+            "args": args,
+            "env": kw["env"],
+            "prompt_file_text": prompt_file.read_text(encoding="utf-8") if prompt_file.exists() else None,
+        })
+        cid = f"temp-conv-{len(seen_calls)}"
+        for suf in (".db", ".db-wal", ".db-shm"):
+            (conv_dir / f"{cid}{suf}").write_bytes(b"sqlite")
+        payload = {
+            "conversation_id": cid,
+            "status": "SUCCESS",
+            "response": '```json\n{"title":"Agy 主题","topics":[{"name":"乙","steps":[1]}]}\n```',
+        }
+        return type("R", (), {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""})()
+
+    monkeypatch.setattr(clustermod.subprocess, "run", fake_run)
+
+    # 短 prompt 直接内联传给 -p
+    out1 = clustermod._run_agy("short prompt", "gemini-pro", 30)
+    assert out1 == {"title": "Agy 主题", "topics": [{"name": "乙", "steps": [1]}]}
+    assert seen_calls[0]["prompt_file_text"] is None
+    assert "--model" in seen_calls[0]["args"] and "gemini-pro" in seen_calls[0]["args"]
+    assert "ANTIGRAVITY_AGENT" not in seen_calls[0]["env"]
+    assert not list(conv_dir.glob("temp-conv-1*"))
+
+    # 超长 prompt 走临时文件 cluster_prompt.txt，避免触及命令行长度上限
+    huge = "x" * (clustermod._AGY_INLINE_PROMPT_LIMIT + 50)
+    out2 = clustermod._run_agy(huge, None, 30)
+    assert out2["title"] == "Agy 主题"
+    assert seen_calls[1]["prompt_file_text"] == huge
+    assert "cluster_prompt.txt" in seen_calls[1]["args"][-1]
+    assert not list(conv_dir.glob("temp-conv-2*"))
+
+
+def test_cli_cluster_routing_host_default_and_explicit_override(tmp_path, monkeypatch, capsys):
+    from s2o.cli import main
+
+    used = []
+
+    def fake_harness(backend, prompt, model, timeout):
+        used.append((backend, model))
+        return {"title": f"由{backend}分群", "topics": [{"name": "主题一", "steps": [1]}]}
+
+    monkeypatch.setattr(clustermod, "_run_harness", fake_harness)
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: f"/bin/{name}")
+    for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+                "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI",
+                "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID",
+                "ORCA_ACP_DIRECT_MCP_AGENT", "S2O_CLUSTER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "th-live")
+
+    src = tmp_path / "s.jsonl"
+    src.write_text("\n".join([
+        json.dumps({"type": "user", "sessionId": "sid-route", "message": {"role": "user", "content": "问题1"}}),
+        json.dumps({"type": "assistant", "sessionId": "sid-route",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "答1"}]}}),
+    ]), encoding="utf-8")
+    vault = tmp_path / "v"; vault.mkdir()
+
+    # 未提及时（默认 auto）：使用当前主智能体 harness（codex）
+    assert main(["import", str(src), "--vault", str(vault), "--no-index"]) == 0
+    assert used[-1] == ("codex", None)
+    assert "codex · zh-CN · 由codex分群" in capsys.readouterr().out
+
+    # 明确提及另一 harness（agy）并强制重分群：使用指定的 agy
+    assert main(["import", str(src), "--vault", str(vault), "--cluster", "agy",
+                 "--model", "fast", "--recluster", "--no-index"]) == 0
+    assert used[-1] == ("agy", "fast")
+    assert "agy · zh-CN · 由agy分群" in capsys.readouterr().out
+
+    # 0 新步骤续写重导：即使本机没有任何 CLI harness，也直接复用旧分组且不报错
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: None)
+    assert main(["import", str(src), "--vault", str(vault), "--no-index"]) == 0
+    assert len(used) == 2
+    assert "没有新步骤，未调用模型" in capsys.readouterr().out
+
+
+def test_two_stage_cluster_prompt_and_external_topics(tmp_path, monkeypatch, capsys):
+    from s2o.cli import main
+
+    # 禁用所有内置 CLI，证明两段式流程完全不依赖任何 CLI harness
+    monkeypatch.setattr(clustermod.shutil, "which", lambda name: None)
+    monkeypatch.setattr(clustermod, "_run_harness", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应调用内置 harness")))
+
+    src = tmp_path / "s.jsonl"
+    vault = tmp_path / "v"; vault.mkdir()
+
+    def write(n):
+        recs = []
+        for i in range(1, n + 1):
+            recs.append({"type": "user", "sessionId": "sid-ext", "message": {"role": "user", "content": f"需求{i}"}})
+            recs.append({"type": "assistant", "sessionId": "sid-ext",
+                         "message": {"role": "assistant", "content": [{"type": "text", "text": f"完成{i}"}]}})
+        src.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs), encoding="utf-8")
+
+    write(2)
+    prompt_file = tmp_path / "prompt.txt"
+    assert main(["cluster-prompt", str(src), "--vault", str(vault), "-o", str(prompt_file)]) == 0
+    prompt_text = prompt_file.read_text(encoding="utf-8")
+    assert '"n": 2' in prompt_text and "需求1" in prompt_text
+
+    topics_file = tmp_path / "topics.json"
+    topics_file.write_text(
+        '```json\n{"title": "外部子代理标题", "topics": [{"name": "核心改造", "steps": [1, 2]}]}\n```',
+        encoding="utf-8",
+    )
+    assert main(["import", str(src), "--vault", str(vault), "--topics", str(topics_file), "--slug", "ext-note", "--no-index"]) == 0
+    assert "topics · zh-CN · 外部子代理标题" in capsys.readouterr().out
+
+    # 无新步骤时 cluster-prompt 不输出 prompt 并给出提示
+    assert main(["cluster-prompt", str(src), "--vault", str(vault)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "没有新步骤" in captured.err
+
+    # 续写 1 步后，cluster-prompt 自动生成增量提示词，--topics 自动增量合并
+    write(3)
+    assert main(["cluster-prompt", str(src), "--vault", str(vault)]) == 0
+    incr_prompt = capsys.readouterr().out
+    assert "existing_topics" in incr_prompt and "核心改造" in incr_prompt and "需求3" in incr_prompt
+
+    incr_topics = tmp_path / "incr.json"
+    incr_topics.write_text('{"topics": [{"name": "补充测试", "steps": [3]}]}', encoding="utf-8")
+    assert main(["import", str(src), "--vault", str(vault), "--topics", str(incr_topics), "--no-index"]) == 0
+    out_msg = capsys.readouterr().out
+    assert "按外部 --topics 合并 1 个新步骤" in out_msg
+
+    md = (vault / "90-Meta" / "sessions" / "Other" / "Claude" / "ext-note" / "ext-note.md").read_text(encoding="utf-8")
+    assert "# 外部子代理标题" in md and "核心改造" in md and "补充测试" in md
+
+    # 无效 --topics JSON 返回退出码 2
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json", encoding="utf-8")
+    assert main(["import", str(src), "--vault", str(vault), "--topics", str(bad), "--no-index"]) == 2
