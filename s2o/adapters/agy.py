@@ -23,7 +23,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import closing
 
-from . import _lookup_files, _record_project, is_temp_workspace, resolve_project
+from . import (
+    _lookup_files, _record_project, is_internal_cluster_workspace,
+    is_temp_workspace, resolve_project,
+)
 
 STEP_USER_INPUT = 14
 STEP_PLANNER_RESPONSE = 15
@@ -137,12 +140,12 @@ def _user_text(input_fields: dict) -> str:
     return _str(input_fields, 1).strip()
 
 
-def _workspace_project(db):
+def _workspace_info(db) -> tuple[str, bool]:
     try:
         row = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
         fields = _fields(row[0]) if row and isinstance(row[0], bytes) else {}
     except (sqlite3.Error, ValueError):
-        return ""
+        return "", False
     workspaces = []
     for item in fields.get(1, []):
         if not isinstance(item, bytes):
@@ -150,6 +153,8 @@ def _workspace_project(db):
         try:
             workspace = _fields(item)
             uri, root = _str(workspace, 1), _str(workspace, 2)
+            if is_internal_cluster_workspace(uri) or is_internal_cluster_workspace(root):
+                return "", True
             if is_temp_workspace(uri):
                 continue
             git = _fields(_sub(workspace, 3) or b"")
@@ -161,9 +166,16 @@ def _workspace_project(db):
                    or resolve_project(git_repo=_str(git, 1))
                    or resolve_project(cwd=root, candidates=[uri]))
         if project:
-            return project
-    return resolve_project(candidates=[value.decode("utf-8", "replace")
-                                       for value in fields.get(7, []) if isinstance(value, bytes)])
+            return project, False
+    extra = [value.decode("utf-8", "replace")
+             for value in fields.get(7, []) if isinstance(value, bytes)]
+    if any(is_internal_cluster_workspace(value) for value in extra):
+        return "", True
+    return resolve_project(candidates=extra), False
+
+
+def _workspace_project(db):
+    return _workspace_info(db)[0]
 
 
 def _meta_rows(db):
@@ -193,7 +205,7 @@ def load(src_path):
         db = sqlite3.connect(uri, uri=True)
         try:
             meta_rows = _meta_rows(db)
-            project = _workspace_project(db)
+            project, internal_cluster = _workspace_info(db)
             rows = db.execute(
                 "select idx, step_type, step_format, step_payload from steps "
                 "where step_type in (?, ?) order by idx",
@@ -268,4 +280,5 @@ def load(src_path):
                 .isoformat().replace("+00:00", "Z")
         except OSError:
             date = ""
-    return records, {"date": date, "title": "", "session_id": sid, "project": project}
+    return records, {"date": date, "title": "", "session_id": sid,
+                     "project": project, "internal_cluster": internal_cluster}

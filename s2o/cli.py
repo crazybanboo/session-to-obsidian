@@ -363,12 +363,15 @@ def cmd_cluster_prompt(a) -> int:
         print(f"--vault 不是有效目录：{a.vault}", file=sys.stderr)
         return 1
     try:
-        steps, _meta, origin_id, source, legacy_id = _load_session_steps(
+        steps, meta, origin_id, source, legacy_id = _load_session_steps(
             a.file, a.source, with_images=False,
         )
     except Exception as e:
         print(f"读取/解析失败（{a.source}）：{e}", file=sys.stderr)
         return 1
+    if meta.get("internal_cluster"):
+        print(f"↷ 跳过 s2o 内部分群临时会话：{a.file}", file=sys.stderr)
+        return 0
     if not steps:
         print("没有可导入的步骤（空 session？）", file=sys.stderr)
         return 1
@@ -418,6 +421,9 @@ def cmd_import(a) -> int:
     except Exception as e:
         print(f"读取/解析失败（{a.source}）：{e}", file=sys.stderr)
         return 1
+    if meta.get("internal_cluster"):
+        print(f"↷ 跳过 s2o 内部分群临时会话：{a.file}", file=sys.stderr)
+        return 0
     if a.project is not None:
         project = project_slug(a.project)
         if not project or any(char in a.project for char in "/\\:"):
@@ -465,6 +471,7 @@ def cmd_import(a) -> int:
             if prev:
                 if prev["n"] >= len(steps):
                     clustering, _ = clustermod.merge_incremental(steps, prev, None, lang=a.lang)
+                    used_backend = "reused"
                     print("  （沿用既有分组；没有新步骤，未调用模型）")
                 else:
                     try:
@@ -475,6 +482,7 @@ def cmd_import(a) -> int:
                         print(f"  （沿用既有分组；只替 {n_new} 个新步骤分群）")
                     except clustermod.ClusterError as e:
                         clustering, _ = clustermod.merge_incremental(steps, prev, None, lang=a.lang)
+                        used_backend = "reused"
                         print(f"⚠ 新步骤分群失败：{e}\n  → 沿用既有分组，新步骤先归「其他」", file=sys.stderr)
         if clustering is None:
             if requested == "time":

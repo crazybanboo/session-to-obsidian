@@ -240,15 +240,37 @@ def _run_codex(prompt: str, model: str | None, timeout: int) -> dict:
         shutil.rmtree(tmp_cwd, ignore_errors=True)
 
 
-def _cleanup_agy_conversation(conversation_id: str | None) -> None:
-    if not conversation_id or not _SAFE_CONV_ID.fullmatch(conversation_id):
-        return
-    conv_dir = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
+def _unlink_agy_db(conv_dir: Path, stem: str) -> None:
     for suffix in (".db", ".db-wal", ".db-shm"):
         try:
-            (conv_dir / f"{conversation_id}{suffix}").unlink(missing_ok=True)
+            (conv_dir / f"{stem}{suffix}").unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _cleanup_agy_conversation(conversation_id: str | None, tmp_cwd: str | None = None) -> None:
+    conv_dir = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
+    if conversation_id and _SAFE_CONV_ID.fullmatch(conversation_id):
+        _unlink_agy_db(conv_dir, conversation_id)
+        return
+    if not tmp_cwd or not conv_dir.is_dir():
+        return
+    # 若 agy 超时或异常退出未打印 conversation_id，按本次唯一的 temp cwd 目录名兜底精准清理
+    import sqlite3
+    from contextlib import closing
+    marker = Path(tmp_cwd).name.encode("utf-8")
+    if not marker:
+        return
+    for db_path in conv_dir.glob("*.db"):
+        matched = False
+        try:
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
+                matched = bool(row and isinstance(row[0], bytes) and marker in row[0])
+        except (OSError, sqlite3.Error):
+            continue
+        if matched:
+            _unlink_agy_db(conv_dir, db_path.stem)
 
 
 def _run_agy(prompt: str, model: str | None, timeout: int) -> dict:
@@ -293,7 +315,7 @@ def _run_agy(prompt: str, model: str | None, timeout: int) -> dict:
     except subprocess.TimeoutExpired:
         raise ClusterError(f"agy -p 超时（>{timeout}s）")
     finally:
-        _cleanup_agy_conversation(conv_id)
+        _cleanup_agy_conversation(conv_id, tmp_cwd=tmp_cwd)
         shutil.rmtree(tmp_cwd, ignore_errors=True)
 
 

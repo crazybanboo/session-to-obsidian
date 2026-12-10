@@ -37,9 +37,20 @@ def uri_to_path(raw: str | None) -> str:
     return path.removesuffix(".code-workspace")
 
 
+_INTERNAL_CLUSTER_SEGMENT_RE = re.compile(r"(?:^|-)s2ocluster[a-z0-9_]{4,}$", re.IGNORECASE)
+
+
 def is_temp_workspace(path: str | None) -> bool:
     normalized = uri_to_path(path).replace("\\", "/").casefold().strip("/")
     return bool(re.search(r"(?:^|/)orca/acp-temp/(?:[^/]+/)*cwd$", normalized))
+
+
+def is_internal_cluster_workspace(path: str | None) -> bool:
+    """识别 s2o 自身 headless 分群使用的临时工作区（prefix='s2ocluster'）。"""
+    normalized = uri_to_path(path).replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    return any(_INTERNAL_CLUSTER_SEGMENT_RE.search(part) for part in normalized.split("/"))
 
 
 def repo_name_from_url(url: str | None) -> str:

@@ -2084,11 +2084,13 @@ def test_cli_cluster_routing_host_default_and_explicit_override(tmp_path, monkey
     assert used[-1] == ("agy", "fast")
     assert "agy · zh-CN · 由agy分群" in capsys.readouterr().out
 
-    # 0 新步骤续写重导：即使本机没有任何 CLI harness，也直接复用旧分组且不报错
+    # 0 新步骤续写重导：即使本机没有任何 CLI harness，也直接复用旧分组且不报错，摘要显示 reused
     monkeypatch.setattr(clustermod.shutil, "which", lambda name: None)
     assert main(["import", str(src), "--vault", str(vault), "--no-index"]) == 0
     assert len(used) == 2
-    assert "没有新步骤，未调用模型" in capsys.readouterr().out
+    reused_out = capsys.readouterr().out
+    assert "没有新步骤，未调用模型" in reused_out
+    assert "reused · zh-CN · 由agy分群" in reused_out
 
 
 def test_two_stage_cluster_prompt_and_external_topics(tmp_path, monkeypatch, capsys):
@@ -2148,3 +2150,76 @@ def test_two_stage_cluster_prompt_and_external_topics(tmp_path, monkeypatch, cap
     bad = tmp_path / "bad.json"
     bad.write_text("not json", encoding="utf-8")
     assert main(["import", str(src), "--vault", str(vault), "--topics", str(bad), "--no-index"]) == 2
+
+
+def test_internal_s2ocluster_sessions_are_skipped_and_cleaned(tmp_path, monkeypatch, capsys):
+    from s2o import adapters
+    from s2o.cli import main
+
+    assert adapters.is_internal_cluster_workspace(r"C:\Users\Lenovo\AppData\Local\Temp\s2oclusterif8425a3")
+    assert adapters.is_internal_cluster_workspace("file:///tmp/s2ocluster1234abcd")
+    assert adapters.is_internal_cluster_workspace("C--Users-Lenovo-Temp-s2oclusterif8425a3")
+    assert not adapters.is_internal_cluster_workspace(r"D:\mycode\toys\session-to-obsidian")
+
+    # 1) Agy 残留的 s2ocluster* 临时 DB：load 标记 internal_cluster，import 与 cluster-prompt 均自动跳过
+    conv_dir = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
+    conv_dir.mkdir(parents=True)
+    monkeypatch.setattr(clustermod.Path, "home", classmethod(lambda cls: tmp_path))
+
+    temp_db = conv_dir / "orphaned-temp.db"
+    db = _agy_db(temp_db)
+    db.execute("INSERT INTO trajectory_meta VALUES ('t-temp', 'c-temp', 1, 1)")
+    db.execute("CREATE TABLE trajectory_metadata_blob (id text, data blob)")
+    db.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)",
+               (_pb((1, _pb((1, "file:///C:/Temp/s2oclusterabcd1234"), (2, r"C:\Temp\s2oclusterabcd1234")))),))
+    db.execute("INSERT INTO steps (idx, step_type, step_format, step_payload) VALUES (0, 14, 0, ?)",
+               (_pb((19, _pb((2, "你是对话主题分群器")))),))
+    db.commit()
+    db.close()
+
+    real_db = conv_dir / "real-user.db"
+    db2 = _agy_db(real_db)
+    db2.execute("INSERT INTO trajectory_meta VALUES ('t-real', 'c-real', 1, 1)")
+    db2.execute("CREATE TABLE trajectory_metadata_blob (id text, data blob)")
+    db2.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)",
+                (_pb((1, _pb((1, "file:///D:/work/real-proj"), (2, r"D:\work\real-proj")))),))
+    db2.commit()
+    db2.close()
+
+    _, agy_meta = agy.load(str(temp_db))
+    assert agy_meta["internal_cluster"] is True and agy_meta["project"] == ""
+    assert "c-temp" not in agy.lookup_projects(search_roots=[conv_dir])
+    assert agy.lookup_projects(search_roots=[conv_dir])["c-real"] == "real-proj"
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    assert main(["import", str(temp_db), "--vault", str(vault), "--cluster", "time"]) == 0
+    assert "跳过 s2o 内部分群临时会话" in capsys.readouterr().err
+    assert not (vault / "90-Meta" / "sessions").exists()
+
+    assert main(["cluster-prompt", str(temp_db)]) == 0
+    cap = capsys.readouterr()
+    assert cap.out == "" and "跳过 s2o 内部分群临时会话" in cap.err
+
+    # 2) Claude 与 Codex 的 s2ocluster* 临时会话也会被自动跳过
+    claude_tmp = tmp_path / "claude_tmp.jsonl"
+    claude_tmp.write_text(json.dumps({
+        "type": "user", "sessionId": "cl-tmp", "cwd": r"C:\Temp\s2ocluster9988aabb",
+        "message": {"role": "user", "content": "分群输入"},
+    }) + "\n", encoding="utf-8")
+    assert main(["import", str(claude_tmp), "--vault", str(vault), "--cluster", "time"]) == 0
+    assert "跳过 s2o 内部分群临时会话" in capsys.readouterr().err
+
+    codex_tmp = tmp_path / "codex_tmp.jsonl"
+    codex_tmp.write_text("\n".join([
+        json.dumps({"type": "session_meta", "payload": {"id": "cx-tmp", "cwd": "/tmp/s2ocluster7766ccdd"}}),
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "分群输入"}}),
+    ]) + "\n", encoding="utf-8")
+    assert main(["import", str(codex_tmp), "--vault", str(vault), "--cluster", "time"]) == 0
+    assert "跳过 s2o 内部分群临时会话" in capsys.readouterr().err
+    assert not (vault / "90-Meta" / "sessions").exists()
+
+    # 3) _cleanup_agy_conversation 在无 conversation_id 时按唯一 temp cwd 名精准清理，不误删正常 DB
+    clustermod._cleanup_agy_conversation(None, tmp_cwd=r"C:\Temp\s2oclusterabcd1234")
+    assert not temp_db.exists()
+    assert real_db.exists()

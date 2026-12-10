@@ -17,7 +17,7 @@ import re
 from itertools import islice
 from pathlib import Path
 
-from . import _lookup_files, _record_project, resolve_project
+from . import _lookup_files, _record_project, is_internal_cluster_workspace, resolve_project
 from ..parse import read_jsonl
 
 # Codex 以 user 角色注入的系統內容(不是使用者真的打的字)
@@ -227,5 +227,7 @@ def load(src_path):
         sid = os.path.splitext(os.path.basename(src_path))[0]
     first_user = next((r["message"]["content"][0]["text"] for r in records
                        if r["message"]["role"] == "user"), "")
+    internal = is_internal_cluster_workspace(cwd)
     return records, {"date": date, "title": first_user[:50].strip(), "session_id": sid,
-                     "cwd": cwd, "project": project}
+                     "cwd": cwd, "project": "" if internal else project,
+                     "internal_cluster": internal}

@@ -69,7 +69,7 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 
 - 来源自动检测（覆盖 Claude / Copilot / Codex / Antigravity），必要时可用 `--source claude|copilot|codex|agy` 显式指定。
 - 输出到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`：`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别时归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录 → Agent 工具 → 年月三级分组）。
-- **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理早期 1 层扁平目录、2 层 Agent 目录或其他旧项目目录下的旧笔记与旧附件，并将新笔记输出到当前 `<Project>/<Agent>/` 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在语义分群模式（`--cluster auto|claude|codex|agy` 或外部 `--topics`）下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。
+- **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理早期 1 层扁平目录、2 层 Agent 目录或其他旧项目目录下的旧笔记与旧附件，并将新笔记输出到当前 `<Project>/<Agent>/` 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在语义分群模式（`--cluster auto|claude|codex|agy` 或外部 `--topics`）下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型，摘要行显示 `reused`；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。此外，`s2o` 会自动识别并跳过自身 headless 分群残留的 `s2ocluster*` 临时会话。
 
 ## 常用选项与子命令
 

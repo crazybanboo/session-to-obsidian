@@ -4,7 +4,7 @@ import json
 from itertools import islice
 from pathlib import Path
 
-from . import _lookup_files, _record_project, resolve_project
+from . import _lookup_files, _record_project, is_internal_cluster_workspace, resolve_project
 from ..parse import read_jsonl, session_id
 
 
@@ -52,5 +52,8 @@ def load(src_path):
             break
     cwd = next((r["cwd"] for r in records
                 if isinstance(r.get("cwd"), str) and r["cwd"].strip()), "")
+    internal = (is_internal_cluster_workspace(cwd)
+                or is_internal_cluster_workspace(Path(src_path).parent.name))
     return records, {"date": date, "title": "", "session_id": session_id(records),
-                     "project": _project(src_path, cwd)}
+                     "project": "" if internal else _project(src_path, cwd),
+                     "internal_cluster": internal}
