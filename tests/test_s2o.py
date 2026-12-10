@@ -3,6 +3,7 @@
 """
 import base64
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -11,10 +12,904 @@ from s2o.parse import Step, clean, parse_records, dump_intents
 from s2o.render import demote_headings, escape_html_tags, render, step_heading
 from s2o.slugs import title_slug, session_slug
 from s2o.cluster import normalize, _extract_json, ClusterError
-from s2o.adapters import agy, codex, copilot, detect
+from s2o.adapters import agy, claude, codex, copilot, detect
+from s2o.artifacts import MANIFEST_NAME, Artifact, collect_artifacts, normalize_path, read_manifest
 from s2o.index import build_index
 from s2o.cli import _under, _read_origin
 import pytest
+
+
+def _artifact_tool(name="Write", path=None, **inp):
+    if path is not None:
+        inp["file_path"] = str(path)
+    return {"type": "tool_use", "name": name, "input": inp}
+
+
+def _artifact_turn(intent, prose="", *tools, sid="artifacts"):
+    return [
+        {"sessionId": sid, "message": {"role": "user", "content": intent}},
+        {"sessionId": sid, "message": {"role": "assistant",
+                                      "content": [*tools, {"type": "text", "text": prose}]}},
+    ]
+
+
+def _write_records(path, records):
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+
+def _artifact_import_args(vault, source, slug="artifact-session"):
+    return ["import", str(source), "--vault", str(vault), "--subdir", "sessions",
+            "--cluster", "time", "--project", "Example", "--slug", slug]
+
+
+def test_agy_formal_artifacts_and_orca_visual_archive(tmp_path, capsys):
+    from s2o.cli import main
+
+    home = tmp_path / ".gemini" / "antigravity-cli"
+    brain = home / "brain" / "conv-1"
+    brain.mkdir(parents=True)
+    for directory in ("scratch", ".system_generated"):
+        (brain / directory).mkdir()
+        (brain / directory / "internal.md").write_text("internal")
+    for name, flags in [
+        ("sidecar.md", {}), ("hidden.md", {"UserFacing": False}), ("malformed.md", []),
+    ]:
+        (brain / name).write_text(name)
+        (brain / f"{name}.metadata.json").write_text(json.dumps(flags))
+    formal = brain / "formal.md"
+    formal.write_bytes(b"edited disk draft\r\n")
+    visual = tmp_path / ".orca" / "chat-scratch" / "agy" / "guide.html"
+    visual.parent.mkdir(parents=True)
+    visual.write_bytes(b"<p>final\x00</p>\r\n")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    source_code = workspace / "main.py"
+    source_code.write_text("workspace")
+    (visual.parent / "guide.visual-check.json").write_text("{}")
+    prose = (
+        '::orca-visual{file="guide.html" title="Guide"}\n'
+        f"[Plan]({formal.as_uri()}#L1-L20) and [Visual]({visual})\n"
+        f"[Workspace]({source_code.as_uri()})\n"
+        f"[Scratch]({(brain / 'scratch/internal.md').as_uri()})\n"
+        f"[System]({(brain / '.system_generated/internal.md').as_uri()})"
+    )
+    conversations = home / "conversations"
+    conversations.mkdir()
+    source = conversations / "conv-1.db"
+    db = _agy_db(source)
+    args = [
+        {"Path": str(formal), "Content": "initial", "ArtifactMetadata": {"UserFacing": True}},
+        {"Path": str(brain / "missing.md"), "Content": "old", "ArtifactMetadata": {}},
+        {"Path": str(brain / "missing.md"), "Content": "latest", "ArtifactMetadata": {}},
+        {"Path": str(brain / "scratch/internal.md"), "ArtifactMetadata": {}},
+        {"Path": str(brain / ".system_generated/internal.md"), "ArtifactMetadata": {}},
+        {"Path": str(brain / "hidden.md"), "ArtifactMetadata": {"UserFacing": False}},
+        {"Path": str(visual), "Content": "draft"},
+        {"Path": str(source_code), "Content": "ordinary workspace source"},
+        {"Path": str(visual.parent / "guide.visual-check.json"), "Content": "{}"},
+    ]
+    calls = [(7, _pb((1, str(i)), (2, "write_file"), (3, json.dumps(inp))))
+             for i, inp in enumerate(args)]
+    for i, kind, payload in [(0, 14, _pb((19, _pb((2, "Create deliverables"))))),
+                             (1, 15, _pb((20, _pb((1, prose), *calls))))]:
+        db.execute("INSERT INTO steps (idx, step_type, step_payload) VALUES (?,?,?)", (i, kind, payload))
+    db.commit()
+    db.close()
+
+    records, meta = agy.load(source)
+    assert meta["artifact_dir"] == str(brain)
+    steps = parse_records(records)
+    assert str(source_code) in steps[0].files
+    assert all(event["path"] != str(source_code) for event in steps[0].artifact_events)
+    assert not parse_records(records, with_artifacts=False)[0].artifact_events
+    assert main(_artifact_import_args(tmp_path, source)) == 0
+    folder = tmp_path / "sessions/Example/Agy/artifact-session"
+    data = {p.name: p.read_bytes() for p in (folder / "artifacts").iterdir() if p.name != MANIFEST_NAME}
+    assert data == {"formal.md": b"edited disk draft\r\n", "missing.md": b"latest",
+                    "sidecar.md": b"sidecar.md", "guide.html": b"<p>final\x00</p>\r\n"}
+    note = (folder / "artifact-session.md").read_text(encoding="utf-8")
+    assert "\n## 产物\n" in note
+    assert "> 🌐 **交互页面**：[Guide](artifacts/guide.html)（`guide.html`）" in note
+    assert "[Plan](artifacts/formal.md#L1-L20)" in note
+    assert "[Visual](artifacts/guide.html)" in note
+    assert source_code.as_uri() in note and "::orca-visual" not in note
+    assert "4 artifacts" in capsys.readouterr().out
+    (brain / "sidecar.md").unlink()
+    assert main(_artifact_import_args(tmp_path, source)) == 0
+    assert (folder / "artifacts/sidecar.md").read_bytes() == b"sidecar.md"
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_orca_visual_adapter_discovery_and_prose_rewriting(tmp_path, agent):
+    from s2o.cli import main
+
+    scratch = tmp_path / "home with spaces/.orca/chat-scratch"
+    scoped = scratch / "scoped"
+    scoped.mkdir(parents=True)
+    page = scoped / "图 50% (draft) [r] #1.html"
+    page.write_bytes(b"html")
+    scratch_only = scoped / "hint.svg"
+    scratch_only.write_bytes(b"svg")
+    code_only = scoped / "only-in-code.htm"
+    code_only.write_bytes(b"code")
+    absolute = f"[page]({page.as_uri()}#section)"
+    raw_link = f"[raw](<{str(page).replace('#', '%23')}>)"
+    prose = (
+        '::orca-visual{file="hint.svg" title="Diagram"}\n'
+        f"{absolute}\n{raw_link}\n![preview]({page.as_uri()})\n"
+        f"~~~markdown\n{absolute}\n[code]({code_only})\n"
+        '::orca-visual{file="only-in-code.htm"}\n~~~\n'
+        f"> ~~~markdown\n> {absolute}\n> ~~~\n"
+        f"- ~~~markdown\n  {absolute}\n  ~~~\n"
+        f"1. Example\n    ~~~markdown\n    {absolute}\n    ~~~\n"
+        f"`{absolute}`\n"
+        f"``multiline\n{absolute}\n``\n"
+        f"[text `]({page.as_uri()})`\n"
+        '<proposed_plan>Inline plan</proposed_plan>'
+    )
+    source = tmp_path / f"{agent}.jsonl"
+    if agent == "codex":
+        records = [
+            {"type": "session_meta", "payload": {"id": "artifact-id",
+                                                "hint": str(scratch / "meta")}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                 "content": [{"type": "input_text", "text": "Create"}]}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec",
+                                                 "input": f'write("{scratch_only}")'}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "write_file",
+                                                 "arguments": json.dumps({"path": str(page),
+                                                                          "content": "draft"})}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call_output",
+                                                 "output": f'"{scratch / "output"}"'}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                 "content": [{"type": "output_text", "text": prose}]}},
+        ]
+        adapter = codex
+        assert_dirs = [str(scratch / "meta"), str(scoped), str(scratch / "output")]
+    else:
+        records = [{"type": "attachment", "attachment": {"snapshot": f'ORCA="{scoped}"'}}]
+        records.extend(_artifact_turn("Create", prose, _artifact_tool(path=page, content="draft")))
+        adapter = claude
+        assert_dirs = [str(scoped)]
+    _write_records(source, records)
+    parsed, meta = adapter.load(source)
+    assert meta["scratch_dirs"] == [normalize_path(path) for path in assert_dirs]
+    assert main([*_artifact_import_args(tmp_path, source), "--lang", "en"]) == 0
+    folder = tmp_path / "sessions/Example" / agent.capitalize() / "artifact-session"
+    assert {p.name for p in (folder / "artifacts").iterdir()} == {page.name, scratch_only.name, MANIFEST_NAME}
+    assert (folder / "artifacts" / page.name).read_bytes() == b"html"
+    note = (folder / "artifact-session.md").read_text(encoding="utf-8")
+    portable = "artifacts/图%2050%25%20%28draft%29%20%5Br%5D%20%231.html"
+    assert f"[page]({portable}#section)" in note and f"![preview]({portable})" in note
+    assert f"[raw]({portable})" in note
+    assert f"`{absolute}`" in note and f"~~~markdown\n{absolute}" in note
+    assert f"> ~~~markdown\n> {absolute}\n> ~~~" in note
+    assert f"- ~~~markdown\n  {absolute}\n  ~~~" in note
+    assert f"1. Example\n    ~~~markdown\n    {absolute}\n    ~~~" in note
+    assert f"``multiline\n{absolute}\n``" in note
+    assert f"[text `]({page.as_uri()})`" in note
+    assert '> 🌐 **Interactive page**: [Diagram](artifacts/hint.svg)' in note
+    assert '::orca-visual{file="only-in-code.htm"}' in note
+    assert "🔧 " in note and "\n📦 " in note
+    assert parse_records(parsed)[0].artifact_events
+
+
+def test_claude_plan_fallback_and_windows_path_normalization(tmp_path):
+    plan = tmp_path / ".claude/plans/draft.md"
+    windows = r"C:\Users\Dev\.orca\chat-scratch\id\view.svg"
+    records = _artifact_turn("Plan", f"[Draft]({plan.as_uri()}#part)",
+                             _artifact_tool(path=plan, content="previous plan"))
+    records.extend(_artifact_turn("Approve", "",
+                                  _artifact_tool("ExitPlanMode", plan="approved plan")))
+    records.extend(_artifact_turn("Visual",
+                                  r"[raw](c:\Users\Dev\.orca\chat-scratch\id\view.svg#L1)"
+                                  "\n[uri](file:///C:/Users/Dev/.orca/chat-scratch/id/view.svg)",
+                                  _artifact_tool(path=windows, content="<svg/>")))
+    steps = parse_records(records)
+    artifacts = collect_artifacts(steps, {})
+    assert [(a.saved_name, a.kind, a.step_indices, a.data) for a in artifacts] == [
+        ("draft.md", "plan", [0, 1], b"approved plan"),
+        ("view.svg", "visual", [2], b"<svg/>"),
+    ]
+    stats = render(steps, {"topics": [{"name": "Topic", "steps": [1, 2, 3]}]},
+                   str(tmp_path / "out"), "note", "", "", artifacts=artifacts)
+    note = (tmp_path / "out/note.md").read_text(encoding="utf-8")
+    assert stats["artifacts"] == 2
+    assert "[Draft](artifacts/draft.md#part)" in note
+    assert "[raw](artifacts/view.svg#L1)" in note and "[uri](artifacts/view.svg)" in note
+    plan.parent.mkdir(parents=True)
+    plan.write_bytes(b"final on disk")
+    assert collect_artifacts(steps, {})[0].data == b"final on disk"
+
+
+def test_plan_approval_consumes_only_the_most_recent_written_plan(tmp_path):
+    plan = tmp_path / ".claude/plans/draft.md"
+    unrelated = plan.with_name("older.md")
+    records = _artifact_turn("Draft", "", _artifact_tool(path=plan, content="draft"),
+                             _artifact_tool("Read", unrelated))
+    records.extend(_artifact_turn("Approve", "", _artifact_tool("ExitPlanMode", plan="named approval")))
+    records.extend(_artifact_turn("Unrelated", "", _artifact_tool("Read", plan),
+                                  _artifact_tool("ExitPlanMode", plan="independent approval")))
+    artifacts = collect_artifacts(parse_records(records), {})
+    assert [(a.saved_name, a.data) for a in artifacts] == [
+        ("draft.md", b"named approval"), ("plan.md", b"independent approval"),
+    ]
+    assert artifacts[1].source_key == "exit_plan:2:0"
+
+
+def test_bare_visual_resolution_stays_scoped_and_requires_unique_global_match(tmp_path):
+    root = tmp_path / ".orca/chat-scratch"
+    paths = [root / folder / "same.html" for folder in ("first", "later", "scoped")]
+    for stamp, path in zip((100, 200, 300), paths):
+        path.parent.mkdir(parents=True)
+        path.write_text(str(stamp))
+        os.utime(path, (stamp, stamp))
+    prose = '::orca-visual{file="same.html"}\n::orca-visual{file="../same.html"}'
+    steps = [Step("first", asst=[prose], ts=101), Step("later", asst=[prose], ts=199)]
+    scoped = collect_artifacts(steps, {"scratch_dirs": [str(paths[2].parent)]}, chat_scratch_root=root)
+    assert [(a.data, a.step_indices) for a in scoped] == [(b"300", [0, 1])]
+    nearest = collect_artifacts(steps, {"scratch_dirs": [str(p.parent) for p in paths]}, chat_scratch_root=root)
+    assert [(a.saved_name, a.data, a.step_indices) for a in nearest] == [
+        ("same.html", b"100", [0]), ("same-2.html", b"200", [1]),
+    ]
+    render(steps, {"topics": [{"name": "Topic", "steps": [1, 2]}]},
+           str(tmp_path / "rendered"), "note", "", "", artifacts=nearest)
+    note = (tmp_path / "rendered/note.md").read_text(encoding="utf-8")
+    assert "](artifacts/same.html)" in note.split("## #2")[0]
+    assert "](artifacts/same-2.html)" in note.split("## #2")[1]
+    assert note.count('::orca-visual{file="../same.html"}') == 2
+    assert collect_artifacts(steps, {}, chat_scratch_root=root) == []
+    paths[0].unlink()
+    paths[2].unlink()
+    assert collect_artifacts(steps, {"scratch_dirs": [str(paths[0].parent)]}, chat_scratch_root=root) == []
+    assert collect_artifacts(steps, {}, chat_scratch_root=root)[0].data == b"200"
+    unsupported = paths[1].with_suffix(".json")
+    unsupported.write_text("{}")
+    directive = f'::orca-visual{{file="{unsupported.as_posix()}"}}\n::orca-visual{{file="same.json"}}'
+    assert not collect_artifacts([Step("JSON", asst=[directive])], {}, chat_scratch_root=root)
+
+
+@pytest.mark.parametrize("scope", ["path", "scoped-pathless", "unscoped-pathless"])
+def test_bare_visual_recovers_recorded_identity_without_a_unique_disk_match(tmp_path, scope):
+    from s2o.artifacts import manifest_bytes, path_key
+
+    root = tmp_path / ".orca/chat-scratch"
+    first, second = root / "first/diagram.html", root / "second/diagram.html"
+    other = root / "unrelated/diagram.html"
+    folders = [first.parent, second.parent]
+    for folder in (*folders, other.parent):
+        folder.mkdir(parents=True)
+    other.write_bytes(b"other chat")
+    if scope == "unscoped-pathless":
+        first.write_bytes(b"sibling chat")
+    meta = {"scratch_dirs": [str(folder) for folder in folders]} if scope != "unscoped-pathless" else {}
+    identity = f"path:{path_key(normalize_path(str(second)))}" if scope == "path" else "visual:diagram.html"
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "diagram-2.html").write_bytes(b"previous archive")
+    (archive / MANIFEST_NAME).write_bytes(manifest_bytes({identity: "diagram-2.html"}))
+    steps = [Step("Review", asst=['::orca-visual{file="diagram.html"}'])]
+    artifacts = collect_artifacts(steps, meta, fallback_dirs=[archive], chat_scratch_root=root)
+    assert [(a.saved_name, a.source_key, a.data) for a in artifacts] == [
+        ("diagram-2.html", identity, b"previous archive"),
+    ]
+
+
+def test_artifact_size_caps_and_sanitized_collisions(tmp_path, capsys):
+    from s2o.artifacts import _MAX_ARTIFACT_BYTES, _safe_name
+
+    scratch = tmp_path / ".orca/chat-scratch/run"
+    scratch.mkdir(parents=True)
+    oversized = scratch / "oversized.html"
+    with oversized.open("wb") as f:
+        f.truncate(_MAX_ARTIFACT_BYTES + 1)
+    records = _artifact_turn(
+        "Files", "",
+        _artifact_tool(path=oversized, content="small fallback"),
+        _artifact_tool(path=scratch / "big-inline.html", content="x" * (_MAX_ARTIFACT_BYTES + 1)),
+        _artifact_tool(path=scratch / "A.md", content="first"),
+        _artifact_tool(path=scratch / "elsewhere/a.md", content="second"),
+    )
+    assert [(a.saved_name, a.data) for a in collect_artifacts(parse_records(records), {})] == [
+        ("A.md", b"first"), ("a-2.md", b"second"),
+    ]
+    assert _safe_name("A<:>.md") == "A.md"
+    assert _safe_name("<\x01>") == "artifact.txt"
+    assert capsys.readouterr().err.count("⚠ Artifact exceeds 5 MiB:") == 2
+
+
+def test_artifact_load_rejects_symlinked_sources_and_fallbacks(tmp_path):
+    scratch = tmp_path / ".orca/chat-scratch/run"
+    scratch.mkdir(parents=True)
+    secret = tmp_path / "secret.html"
+    secret.write_bytes(b"private")
+    redirect = scratch / "redirect.html"
+    try:
+        redirect.symlink_to(secret)
+        (scratch / "redirect-dir").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem cannot create symlinks")
+    records = _artifact_turn(
+        "Files", f"[Unsafe]({redirect.as_uri()})",
+        _artifact_tool(path=redirect, content="unsafe fallback"),
+        _artifact_tool(path=scratch / "redirect-dir/secret.html", content="unsafe parent"),
+    )
+    steps = parse_records(records)
+    fallback = tmp_path / "previous"
+    fallback.mkdir()
+    (fallback / "redirect.html").write_text("previous archive")
+    (fallback / "unavailable.html").symlink_to(secret)
+    steps[0].asst += [f"[Unavailable]({scratch / 'unavailable.html'})"]
+    artifacts = collect_artifacts(steps, {}, fallback_dirs=[fallback])
+    assert not artifacts
+    render(steps, {"topics": [{"name": "Topic", "steps": [1]}]},
+           str(tmp_path / "safe"), "note", "", "", artifacts=artifacts)
+    note = (tmp_path / "safe/note.md").read_text(encoding="utf-8")
+    assert f"[Unsafe]({redirect.as_uri()})" in note
+    assert "[Unavailable](artifacts/" not in note
+
+
+def test_artifact_reimport_keeps_groups_and_recovers_old_archive(tmp_path, monkeypatch):
+    from s2o import cluster
+    from s2o.cli import main
+
+    page = tmp_path / ".orca/chat-scratch/original/visual.html"
+    page.parent.mkdir(parents=True)
+    page.write_bytes(b"disk export")
+    source = tmp_path / "source.jsonl"
+    records = _artifact_turn("Make a visual", f"[Visual]({page.as_uri()})\n"
+                             '::orca-visual{file="visual.html" title="Visual"}')
+    _write_records(source, records)
+    args = _artifact_import_args(tmp_path, source)
+    args[args.index("time")] = "claude_cli"
+    grouping = {"title": "Original", "topics": [{"name": "Stable topic", "steps": [1]}]}
+    monkeypatch.setattr(cluster, "cluster", lambda *a, **kw: grouping)
+    assert main(args) == 0
+    sessions = tmp_path / "sessions"
+    folder = sessions / "Example/Claude/artifact-session"
+    note = folder / "artifact-session.md"
+    old = sessions / "legacy"
+    folder.rename(old)
+    page.unlink()
+    records.extend(_artifact_turn("Follow up", "Done."))
+    _write_records(source, records)
+
+    def incremental(steps, previous, **kwargs):
+        assert previous == {**grouping, "n": 1}
+        assert len(steps) == 2
+        return {"title": "Original", "topics": [{"name": "Stable topic", "steps": [1, 2]}]}, 1
+
+    monkeypatch.setattr(cluster, "cluster_incremental", incremental)
+    assert main(args) == 0
+    assert not old.exists()
+    assert (folder / "artifacts/visual.html").read_bytes() == b"disk export"
+    contents = note.read_text(encoding="utf-8")
+    assert "[Visual](artifacts/visual.html)" in contents
+    assert "[[#主题 1 · Stable topic|Stable topic]]" in contents
+    assert "## #2 · Follow up" in contents
+    assert page.as_uri() not in contents
+
+
+def test_import_no_artifacts_keeps_original_prose_and_stats(tmp_path, capsys):
+    from s2o.cli import main
+
+    page = tmp_path / ".orca/chat-scratch/run/visual.html"
+    source = tmp_path / "source.jsonl"
+    directive = '::orca-visual{file="visual.html"}'
+    _write_records(source, _artifact_turn("Visual", directive,
+                                        _artifact_tool(path=page, content="<p>Hi</p>")))
+    assert main([*_artifact_import_args(tmp_path, source), "--lang", "en", "--no-artifacts"]) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    body = note.read_text(encoding="utf-8")
+    assert "> 1 steps · 1 topics · 0 images · Canvas: [[artifact-session.canvas]]" in body
+    assert directive in body and "## artifacts" not in body and "📦" not in body
+    assert not (note.parent / "artifacts").exists()
+    assert " artifacts" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("already_archived", [False, True])
+@pytest.mark.parametrize("failure", ["second.html", MANIFEST_NAME])
+def test_mixed_artifact_export_restores_files_and_created_directory(tmp_path, monkeypatch, already_archived, failure):
+    from s2o import index
+    from s2o.cli import main
+
+    scratch = tmp_path / ".orca/chat-scratch/mixed"
+    source = tmp_path / "source.jsonl"
+    args = _artifact_import_args(tmp_path, source)
+    tools = [_artifact_tool(path=scratch / "first.html", content="previous")] if already_archived else []
+    _write_records(source, _artifact_turn("First turn", "Prior note", *tools))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    artifact_dir = note.parent / "artifacts"
+    original = {path: path.read_bytes() for path in (note, note.with_suffix(".canvas"))}
+    extra = note.parent / "personal.txt"
+    extra.write_bytes(b"user file")
+    original[extra] = b"user file"
+    if already_archived:
+        personal_artifact = artifact_dir / "personal.md"
+        personal_artifact.write_bytes(b"user artifact")
+        original[personal_artifact] = b"user artifact"
+        original[artifact_dir / "first.html"] = b"previous"
+        original[artifact_dir / MANIFEST_NAME] = (artifact_dir / MANIFEST_NAME).read_bytes()
+
+    _write_records(source, _artifact_turn("Second turn", "New note",
+                                        _artifact_tool(path=scratch / "first.html", content="updated"),
+                                        _artifact_tool(path=scratch / "second.html", content="new")))
+    replace = index.replace_file
+    open_path = Path.open
+    target = artifact_dir / failure
+
+    def fail_after_replacing_artifact(path, data):
+        replace(path, data)
+        if path == target and data != original.get(path):
+            raise OSError("simulated artifact replacement failure")
+
+    def interrupt_after_creating_artifact(path, mode="r", *args, **kwargs):
+        stream = open_path(path, mode, *args, **kwargs)
+        if path == target and mode == "xb":
+            stream.close()
+            raise KeyboardInterrupt
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "replace_file", fail_after_replacing_artifact)
+        patch.setattr(Path, "open", interrupt_after_creating_artifact)
+        if target in original:
+            assert main(args) == 1
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                main(args)
+    assert all(path.read_bytes() == data for path, data in original.items())
+    assert not (artifact_dir / "second.html").exists()
+    assert artifact_dir.exists() == already_archived
+    assert main(args) == 0
+    assert (artifact_dir / "first.html").read_bytes() == b"updated"
+    assert (artifact_dir / "second.html").read_bytes() == b"new"
+    assert extra.read_bytes() == b"user file"
+    if already_archived:
+        assert personal_artifact.read_bytes() == b"user artifact"
+
+
+def test_mixed_artifact_export_rejects_redirected_destinations(tmp_path):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    args = _artifact_import_args(tmp_path, source)
+    _write_records(source, _artifact_turn("First turn"))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    before = note.read_bytes()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "page.html"
+    target.write_bytes(b"outside file")
+    artifact_dir = note.parent / "artifacts"
+    try:
+        artifact_dir.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem cannot create symlinks")
+    page = tmp_path / ".orca/chat-scratch/run/page.html"
+    _write_records(source, _artifact_turn("Second turn", "", _artifact_tool(path=page, content="new")))
+    assert main(args) == 1
+    assert note.read_bytes() == before and target.read_bytes() == b"outside file"
+    artifact_dir.unlink()
+    artifact_dir.mkdir()
+    (artifact_dir / target.name).symlink_to(target)
+    assert main(args) == 0
+    assert (artifact_dir / target.name).is_symlink() and target.read_bytes() == b"outside file"
+    assert (artifact_dir / "page-2.html").read_bytes() == b"new"
+
+
+def test_migrate_preserves_artifacts_and_index_ignores_archived_markdown(tmp_path, monkeypatch):
+    from s2o import index
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+    old = sessions / "legacy"
+    old_artifacts = old / "artifacts"
+    old_artifacts.mkdir(parents=True)
+    note = old / "legacy.md"
+    original = (b'---\noriginSessionId: "claude-id"\nsource: "claude"\n---\n# Managed\n'
+                b'[Plan](artifacts/plan.md)\n![[_attachments/sessions/legacy/shot.png]]\n')
+    note.write_bytes(original)
+    archived = b'---\noriginSessionId: "not-a-session"\nsource: "claude"\n---\n# Archived plan'
+    (old_artifacts / "plan.md").write_bytes(archived)
+    attachment = tmp_path / "_attachments/sessions/legacy/shot.png"
+    attachment.parent.mkdir(parents=True)
+    attachment.write_bytes(b"png")
+    expected = sessions / "Other/Claude/legacy"
+    args = ["migrate", "--vault", str(tmp_path), "--subdir", "sessions", "--no-lookup"]
+    replace = index.replace_file
+
+    def fail_after_migration(path, data):
+        replace(path, data)
+        if path == expected / note.name and data != original:
+            raise OSError("simulated migration update failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "replace_file", fail_after_migration)
+        assert main(args) == 1
+    assert note.read_bytes() == original
+    assert (old_artifacts / "plan.md").read_bytes() == archived
+    assert attachment.read_bytes() == b"png"
+    assert not expected.exists()
+    assert main(args) == 0
+    assert not old.exists()
+    assert (expected / "artifacts/plan.md").read_bytes() == archived
+    assert "[Plan](artifacts/plan.md)" in (expected / note.name).read_text(encoding="utf-8")
+    output = (sessions / "INDEX.md").read_text(encoding="utf-8")
+    assert "Managed" in output and "Archived plan" not in output
+
+
+def test_mixed_import_reserves_personal_filename_and_preserves_it_on_dedupe(tmp_path):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    scratch = tmp_path / ".orca/chat-scratch/run"
+    args = _artifact_import_args(tmp_path, source)
+    _write_records(source, _artifact_turn("First", "", _artifact_tool(path=scratch / "owned.html", content="one")))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    folder = note.parent / "artifacts"
+    personal = folder / "personal.html"
+    personal.write_bytes(b"personal")
+    records = _artifact_turn("First", "", _artifact_tool(path=scratch / "owned.html", content="two"),
+                             _artifact_tool(path=scratch / "personal.html", content="exported"))
+    _write_records(source, records)
+    assert main(args) == 0
+    assert personal.read_bytes() == b"personal"
+    assert (folder / "owned.html").read_bytes() == b"two"
+    assert (folder / "personal-2.html").read_bytes() == b"exported"
+    manifest = (folder / MANIFEST_NAME).read_bytes()
+    assert set(read_manifest(folder).values()) == {"owned.html", "personal-2.html"}
+    assert main([*args, "--no-artifacts"]) == 0
+    assert personal.read_bytes() == b"personal" and (folder / MANIFEST_NAME).read_bytes() == manifest
+    assert "## 产物" not in note.read_text(encoding="utf-8")
+    args[args.index("Example")] = "Moved"
+    assert main(args) == 0
+    assert not note.exists() and personal.read_bytes() == b"personal"
+    moved, = (tmp_path / "sessions/Moved").rglob("artifact-session.md")
+    assert (moved.parent / "artifacts/personal-2.html").read_bytes() == b"exported"
+    assert main([*args, "--no-artifacts"]) == 0
+    assert not (moved.parent / "artifacts").exists()
+
+
+@pytest.mark.parametrize("invalid_manifest", [False, True])
+def test_mixed_import_cannot_claim_personal_files_from_unowned_directory(tmp_path, invalid_manifest):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    args = _artifact_import_args(tmp_path, source)
+    _write_records(source, _artifact_turn("Before"))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    before = note.read_bytes()
+    folder = note.parent / "artifacts"
+    folder.mkdir()
+    personal = folder / "Page.html"
+    personal.write_bytes(b"personal")
+    if invalid_manifest:
+        (folder / MANIFEST_NAME).write_bytes(b"personal manifest")
+    page = tmp_path / ".orca/chat-scratch/run/page.html"
+    _write_records(source, _artifact_turn("After", "", _artifact_tool(path=page, content="exported")))
+    assert main(args) == int(invalid_manifest)
+    assert personal.read_bytes() == b"personal"
+    if invalid_manifest:
+        assert (folder / MANIFEST_NAME).read_bytes() == b"personal manifest"
+        assert note.read_bytes() == before
+    else:
+        assert (folder / "page-2.html").read_bytes() == b"exported"
+        assert set(read_manifest(folder).values()) == {"page-2.html"}
+
+
+def test_reimport_preserves_same_name_artifact_identities_and_recovers_oversized_sources(tmp_path, capsys):
+    from s2o.artifacts import _MAX_ARTIFACT_BYTES
+    from s2o.cli import main
+
+    scratch = tmp_path / ".orca/chat-scratch"
+    left = scratch / "left/shared.html"
+    right = scratch / "right/shared.html"
+    for path, data in ((left, b"left"), (right, b"right")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+    source = tmp_path / "source.jsonl"
+    args = _artifact_import_args(tmp_path, source)
+    _write_records(source, _artifact_turn("Export", f"[Left]({left.as_uri()}) [Right]({right.as_uri()})"))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    folder = note.parent / "artifacts"
+    manifest = (folder / MANIFEST_NAME).read_bytes()
+    left.unlink()
+    with right.open("wb") as f:
+        f.truncate(_MAX_ARTIFACT_BYTES + 1)
+    _write_records(source, _artifact_turn("Export", f"[Right]({right.as_uri()}) [Left]({left.as_uri()})"))
+    assert main(args) == 0
+    assert (folder / MANIFEST_NAME).read_bytes() == manifest
+    assert (folder / "shared.html").read_bytes() == b"left"
+    assert (folder / "shared-2.html").read_bytes() == b"right"
+    assert "[Right](artifacts/shared-2.html) [Left](artifacts/shared.html)" in note.read_text(encoding="utf-8")
+    output = capsys.readouterr().err
+    assert "⚠ Artifact exceeds 5 MiB" in output and "⚠ Kept previous archived copy" in output
+
+    third = scratch / "other/shared.html"
+    ambiguous = parse_records(_artifact_turn("Other", f"[Other]({third.as_uri()})"))
+    assert not collect_artifacts(ambiguous, {}, fallback_dirs=[folder])
+    right.unlink()
+    oversized = _artifact_tool(path=right, content="x" * (_MAX_ARTIFACT_BYTES + 1))
+    inline = parse_records(_artifact_turn("Inline too large", "", oversized))
+    assert collect_artifacts(inline, {}, fallback_dirs=[folder])[0].data == b"right"
+
+
+def test_fallback_requires_a_valid_manifest_and_missing_does_not_reserve_name(tmp_path):
+    from s2o.artifacts import manifest_bytes, path_key
+
+    root = tmp_path / ".orca/chat-scratch"
+    first, second = root / "first/same.md", root / "second/same.md"
+    second.parent.mkdir(parents=True)
+    second.write_bytes(b"available")
+    prose = f"[Missing]({first.as_uri()}) [Disk]({second.as_uri()})"
+    steps = [Step("Compare", asst=[prose])]
+    archive = tmp_path / "previous"
+    archive.mkdir()
+    (archive / "same.md").write_bytes(b"user content")
+    assert [(a.saved_name, a.data) for a in collect_artifacts(steps, {}, fallback_dirs=[archive])] == [
+        ("same.md", b"available")
+    ]
+    missing = [Step("Missing", asst=[f"[First]({first.as_uri()})"])]
+    assert not collect_artifacts(missing, {}, fallback_dirs=[archive])
+    (archive / MANIFEST_NAME).write_text("invalid manifest", encoding="utf-8")
+    assert not collect_artifacts(missing, {}, fallback_dirs=[archive])
+    (archive / MANIFEST_NAME).write_bytes(manifest_bytes(
+        {f"path:{path_key(normalize_path(str(first)))}": "same.md"}
+    ))
+    assert collect_artifacts(missing, {}, fallback_dirs=[archive])[0].data == b"user content"
+
+
+def test_agy_visibility_filters_linked_files_and_latest_tool_decision(tmp_path):
+    root = tmp_path / ".gemini/antigravity-cli/brain/run"
+    root.mkdir(parents=True)
+    hidden_tool, hidden_sidecar, visible = (root / name for name in ("tool.md", "sidecar.md", "visible.md"))
+    for path in (hidden_tool, hidden_sidecar, visible):
+        path.write_bytes(b"disk")
+    (root / "sidecar.md.metadata.json").write_text('{"UserFacing": false}', encoding="utf-8")
+    (root / "tool.md.metadata.json").write_text('{"UserFacing": true}', encoding="utf-8")
+    prose = " ".join(f"[{path.stem}]({path.as_uri()})" for path in (hidden_tool, hidden_sidecar, visible))
+    steps = parse_records(_artifact_turn(
+        "Visibility", prose,
+        _artifact_tool(path=hidden_tool, ArtifactMetadata={"UserFacing": True}),
+        _artifact_tool("Edit", hidden_tool, ArtifactMetadata={"UserFacing": False}),
+        _artifact_tool(path=hidden_sidecar, ArtifactMetadata={"UserFacing": True}),
+        _artifact_tool(path=visible, ArtifactMetadata={"UserFacing": False}),
+        _artifact_tool("Edit", visible, ArtifactMetadata={"UserFacing": True}),
+    ))
+    artifacts = collect_artifacts(steps, {"artifact_dir": str(root)})
+    assert [artifact.saved_name for artifact in artifacts] == ["visible.md"]
+    render(steps, {"topics": [{"name": "Topic", "steps": [1]}]}, str(tmp_path / "out"),
+           "note", "", "", artifacts=artifacts)
+    body = (tmp_path / "out/note.md").read_text(encoding="utf-8")
+    assert hidden_tool.as_uri() in body and hidden_sidecar.as_uri() in body
+    assert "[visible](artifacts/visible.md)" in body
+
+
+def test_brain_link_checks_its_sidecar_without_a_recorded_artifact_directory(tmp_path):
+    hidden = tmp_path / ".gemini/antigravity-cli/brain/run/hidden.md"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_bytes(b"private")
+    hidden.with_name("hidden.md.metadata.json").write_text('{"UserFacing": false}', encoding="utf-8")
+    prose = f"[Hidden]({hidden.as_uri()})"
+    assert not collect_artifacts(parse_records(_artifact_turn("Copied session", prose)),
+                                 {"artifact_dir": ""})
+    curated = _artifact_turn("Explicit decision", prose,
+                             _artifact_tool("Edit", hidden, ArtifactMetadata={"UserFacing": True}))
+    assert collect_artifacts(parse_records(curated), {"artifact_dir": ""})[0].data == b"private"
+
+
+def test_pathless_plan_approvals_have_distinct_manifest_identities(tmp_path):
+    records = _artifact_turn("Approve one", "", _artifact_tool("ExitPlanMode", plan="first"),
+                             _artifact_tool("ExitPlanMode", plan="second"))
+    records.extend(_artifact_turn("Approve again", "", _artifact_tool("ExitPlanMode", plan="third")))
+    steps = parse_records(records)
+    artifacts = collect_artifacts(steps, {})
+    assert [(a.saved_name, a.data, a.source_key) for a in artifacts] == [
+        ("plan.md", b"first", "exit_plan:0:0"),
+        ("plan-2.md", b"second", "exit_plan:0:1"),
+        ("plan-3.md", b"third", "exit_plan:1:0"),
+    ]
+
+
+def test_index_skips_legacy_archive_but_keeps_ordinary_artifacts_slug(tmp_path):
+    from s2o.artifacts import manifest_bytes
+    from s2o.cli import main
+
+    sessions = tmp_path / "sessions"
+    legacy = _write_session_note(sessions / "Claude/Claude", "originSessionId: artifacts\nsource: claude")
+    directory = legacy.parent / "ARTIFACTS"
+    directory.mkdir()
+    # The reserved name check must also be case-insensitive.
+    fake = directory / "plan.md"
+    fake.write_text("---\noriginSessionId: artifacts\nsource: claude\n---\n# Fake artifact note", encoding="utf-8")
+    ordinary = _write_session_note(sessions / "Other/Claude/artifacts", "originSessionId: other\nsource: claude")
+    assert build_index(sessions)["sessions"] == 2
+    assert "Fake artifact note" not in (sessions / "INDEX.md").read_text(encoding="utf-8")
+    archive = directory.with_name("artifacts")
+    temporary = directory.rename(directory.with_name("archive-before-move"))
+    temporary.rename(archive)
+    (archive / MANIFEST_NAME).write_bytes(manifest_bytes({"exit_plan:0:0": "plan.md"}))
+    source = tmp_path / "source.jsonl"
+    _write_records(source, _artifact_turn("Export"))
+    assert main(_artifact_import_args(tmp_path, source, slug="reimported")) == 0
+    assert not archive.exists() and ordinary.exists() and not legacy.exists()
+    assert build_index(sessions)["sessions"] == 2
+
+
+def test_artifact_reads_allow_redirected_ancestors_and_cli_vault_alias(tmp_path):
+    from s2o.cli import main
+
+    real = tmp_path / "real"
+    path = real / "home/.orca/chat-scratch/run/page.html"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"local")
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem cannot create directory symlinks")
+    source_path = alias / path.relative_to(real)
+    source = tmp_path / "source.jsonl"
+    _write_records(source, _artifact_turn("Export", f"[Page]({source_path.as_uri()})"))
+    assert main(_artifact_import_args(alias, source)) == 0
+    exported, = (real / "sessions").rglob("page.html")
+    assert exported.read_bytes() == b"local"
+    path.unlink()
+    assert main(_artifact_import_args(alias, source)) == 0
+    assert exported.read_bytes() == b"local"
+
+
+def test_codex_malformed_payload_type_still_loads_session(tmp_path):
+    source = tmp_path / "codex.jsonl"
+    _write_records(source, [
+        {"type": "response_item", "payload": {"type": ["bad"]}},
+        {"type": "event_msg", "payload": {"type": {"bad": "value"}}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "Still here"}},
+    ])
+    records, meta = codex.load(source)
+    assert parse_records(records)[0].intent == "Still here" and meta["scratch_dirs"] == []
+
+
+def test_mixed_export_rolls_back_mkdir_that_completed_before_interrupt(tmp_path, monkeypatch):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    args = _artifact_import_args(tmp_path, source)
+    _write_records(source, _artifact_turn("Initial"))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    (note.parent / "personal").write_bytes(b"personal")
+    initial = note.read_bytes()
+    dest = note.parent / "artifacts"
+    page = tmp_path / ".orca/chat-scratch/run/page.html"
+    _write_records(source, _artifact_turn("Export", "", _artifact_tool(path=page, content="new")))
+    mkdir = Path.mkdir
+
+    def interrupt_after_mkdir(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if path == dest:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "mkdir", interrupt_after_mkdir)
+    with pytest.raises(KeyboardInterrupt):
+        main(args)
+    assert not dest.exists() and note.read_bytes() == initial
+
+
+def test_exclusive_export_rolls_back_artifacts_after_attachment_publish_error(tmp_path, monkeypatch):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    args = [*_artifact_import_args(tmp_path, source), "--images"]
+    page = tmp_path / ".orca/chat-scratch/run/page.html"
+    _write_records(source, _artifact_turn("Before", "", _artifact_tool(path=page, content="before")))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    attachment_dir, = (tmp_path / "_attachments").rglob("artifact-session")
+    image = attachment_dir / "keep.png"
+    image.write_bytes(b"image")
+    originals = {p: p.read_bytes() for p in note.parent.rglob("*") if p.is_file()}
+    _write_records(source, _artifact_turn("After", "", _artifact_tool(path=page, content="after")))
+    rename = Path.rename
+
+    def fail_after_attachments(path, target):
+        result = rename(path, target)
+        if path.name == "new" and target == attachment_dir:
+            assert (note.parent / "artifacts/page.html").read_bytes() == b"after"
+            raise OSError("failed after attachment publish")
+        return result
+
+    monkeypatch.setattr(Path, "rename", fail_after_attachments)
+    assert main(args) == 1
+    assert all(p.read_bytes() == data for p, data in originals.items())
+    assert image.read_bytes() == b"image"
+
+
+def test_exclusive_export_preserves_user_file_added_before_backup(tmp_path, monkeypatch):
+    from s2o.cli import main
+
+    source = tmp_path / "source.jsonl"
+    args = _artifact_import_args(tmp_path, source)
+    page = tmp_path / ".orca/chat-scratch/run/page.html"
+    _write_records(source, _artifact_turn("Before", "", _artifact_tool(path=page, content="before")))
+    assert main(args) == 0
+    note, = (tmp_path / "sessions").rglob("artifact-session.md")
+    personal = note.parent / "artifacts/personal.md"
+    before = note.read_bytes()
+    _write_records(source, _artifact_turn("After", "", _artifact_tool(path=page, content="after")))
+    rename = Path.rename
+
+    def create_personal_file_during_backup(path, target):
+        if path == note.parent and target.name == "previous":
+            personal.write_bytes(b"personal")
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", create_personal_file_during_backup)
+    assert main(args) == 1
+    assert personal.read_bytes() == b"personal" and note.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["../escape.html", r"out\evil.html", "sub/file", "foo..md", "nul\0.md", MANIFEST_NAME])
+def test_render_rejects_unsafe_artifact_basename(tmp_path, name):
+    artifact = Artifact(name, "", "visual", "Example", b"x", [], set())
+    with pytest.raises(ValueError):
+        render([], {}, tmp_path / "out", "note", "", "", artifacts=[artifact])
+    assert not (tmp_path / "out/artifacts").exists()
+
+
+@pytest.mark.parametrize("redirect_directory", [False, True])
+def test_render_rejects_redirected_artifact_boundary(tmp_path, redirect_directory):
+    out = tmp_path / "out"
+    out.mkdir()
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    target = foreign / "page.html"
+    target.write_bytes(b"outside")
+    directory = out / "artifacts"
+    try:
+        if redirect_directory:
+            directory.symlink_to(foreign, target_is_directory=True)
+        else:
+            directory.mkdir()
+            (directory / target.name).symlink_to(target)
+    except OSError:
+        pytest.skip("filesystem cannot create symlinks")
+    artifact = Artifact("page.html", "", "visual", "Example", b"x", [], set())
+    with pytest.raises(ValueError):
+        render([], {}, out, "note", "", "", artifacts=[artifact])
+    assert target.read_bytes() == b"outside"
+
+
+def test_artifact_markdown_comments_mixed_containers_titles_and_fragments(tmp_path):
+    path = tmp_path / ".orca/chat-scratch/run/page.html"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"page")
+    other = path.with_name("hidden.html")
+    other.write_bytes(b"hidden")
+    fenced = f"- > ~~~\n  > [Mixed]({path.as_uri()})\n  > ~~~\n"
+    comment = (f"<!-- [Comment]({path.as_uri()}) [Hidden]({other.as_uri()})\n"
+               '::orca-visual{file="hidden.html"}\n~~~\n-->\n')
+    prose = (fenced + comment
+             + f'[Title]({path.as_uri()} "a lone ) and note (1)")\n'
+             + f"[Fragment](<{path.as_uri()}#my section (1)>)\n"
+             + r'::orca-visual{file="page.html" title="Use \\ and \"quotes\""}')
+    steps = [Step("Example", asst=[prose])]
+    artifacts = collect_artifacts(steps, {})
+    assert [a.saved_name for a in artifacts] == ["page.html"]
+    assert artifacts[0].title == 'Use \\ and "quotes"'
+    render(steps, {"topics": [{"name": "Topic", "steps": [1]}]}, tmp_path / "out", "note",
+           "", "", artifacts=artifacts, lang="en")
+    body = (tmp_path / "out/note.md").read_text(encoding="utf-8")
+    assert fenced in body and comment in body
+    assert '[Title](artifacts/page.html "a lone ) and note (1)")' in body
+    assert "[Fragment](artifacts/page.html#my%20section%20%281%29)" in body
+    assert '> 🌐 **Interactive page**: [Use \\\\ and "quotes"](artifacts/page.html)' in body
 
 
 # ── parse:NOISE 清理 ──

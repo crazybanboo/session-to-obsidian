@@ -200,7 +200,8 @@ def lookup_projects(search_roots=None) -> dict[str, str]:
 
 def load(src_path):
     """→ (records, meta)。session_id = conversation(cascade)id;date = 第一個步驟時間。"""
-    uri = Path(src_path).resolve().as_uri() + "?mode=ro"
+    source = Path(src_path).resolve()
+    uri = source.as_uri() + "?mode=ro"
     try:
         db = sqlite3.connect(uri, uri=True)
         try:
@@ -280,5 +281,11 @@ def load(src_path):
                 .isoformat().replace("+00:00", "Z")
         except OSError:
             date = ""
+    artifact_dir = ""
+    if source.parent.name == "conversations" and sid not in {".", ".."} and not any(
+        char in sid for char in "/\\:\0"
+    ):
+        artifact_dir = str(source.parent.parent / "brain" / sid)
     return records, {"date": date, "title": "", "session_id": sid,
-                     "project": project, "internal_cluster": internal_cluster}
+                     "project": project, "internal_cluster": internal_cluster,
+                     "artifact_dir": artifact_dir}

@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__, adapters, cluster as clustermod, i18n, index as indexmod, parse, render
+from . import artifacts as artifactsmod
 from .slugs import project_slug, session_slug
 
 _RESERVED_CATEGORIES = {name.lower() for name in adapters.SOURCE_DIRS.values()}
@@ -131,9 +132,26 @@ def _regular_file(path):
     return stat.S_ISREG(info.st_mode) and not indexmod.is_redirected(info)
 
 
+def _regular_directory(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not indexmod.is_redirected(info)
+
+
 def _exclusive_session(folder, note):
     owned = {note, note.with_suffix(".canvas")}
-    return all(entry in owned and _regular_file(entry) for entry in folder.iterdir())
+    for entry in folder.iterdir():
+        if entry.name == "artifacts" and _regular_directory(entry):
+            manifest = artifactsmod.read_manifest(entry)
+            if manifest is not None:
+                names = {*manifest.values(), artifactsmod.MANIFEST_NAME}
+                if all(child.name in names and _regular_file(child) for child in entry.iterdir()):
+                    continue
+        if entry not in owned or not _regular_file(entry):
+            return False
+    return True
 
 
 def _mixed_session_ids(folder, agent):
@@ -266,8 +284,10 @@ def _move_directory(source, target):
 
 
 def _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
-                   origin_id, source, project, replacing, mixed, preserve_attachments=False):
+                   origin_id, source, project, replacing, mixed, preserve_attachments=False,
+                   artifacts=None):
     stages, backups, moves, file_updates, new_images = [], {}, [], [], []
+    created_dirs = []
     targets = [out_dir]
     if a.images or (replacing and attach_abs.exists() and not preserve_attachments):
         targets.append(attach_abs)
@@ -281,7 +301,7 @@ def _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
         stats = render.render(steps, clustering, str(staged[out_dir]), slug,
                               str(staged.get(attach_abs, attach_abs)), attach_rel,
                               noimg=not a.images, origin_id=origin_id, source=source, lang=a.lang,
-                              project=project)
+                              project=project, artifacts=artifacts)
         try:
             for target, new in staged.items():
                 if mixed and target == out_dir:
@@ -302,6 +322,8 @@ def _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
                     backup = new.with_name("previous")
                     backups[target] = backup
                     target.rename(backup)
+                    if target == out_dir and not _exclusive_session(backup, backup / f"{slug}.md"):
+                        raise FileExistsError(f"会话目录在导出时发生变化：{target}")
                 if new.exists():
                     moves.append((target, new))
                     if replacing:
@@ -309,16 +331,65 @@ def _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
                     else:
                         _move_directory(new, target)
             if mixed:
-                for suffix in (".md", ".canvas"):
-                    path = indexmod.checked_vault_path(a.vault, out_dir / f"{slug}{suffix}", directory=False)
+                files = [Path(f"{slug}{suffix}") for suffix in (".md", ".canvas")]
+                staged_artifacts = staged[out_dir] / "artifacts"
+                if staged_artifacts.is_dir():
+                    dest = indexmod.checked_vault_path(a.vault, out_dir / "artifacts")
+                    if not dest.exists():
+                        try:
+                            dest.mkdir(exist_ok=False)
+                            created_dirs.append(dest)
+                        except KeyboardInterrupt:
+                            if dest not in created_dirs and _regular_directory(dest):
+                                created_dirs.append(dest)
+                            raise
+                    prior = artifactsmod.read_manifest(dest)
+                    manifest_path = dest / artifactsmod.MANIFEST_NAME
+                    if prior is None and os.path.lexists(manifest_path):
+                        raise ValueError(f"无法更新无效的产物清单：{manifest_path}")
+                    prior = prior or {}
+                    exported = artifactsmod.read_manifest(staged_artifacts)
+                    if exported is None:
+                        raise ValueError(f"无效的产物清单：{staged_artifacts}")
+                    owned = set(prior.values())
+                    replaced = {name.casefold() for name in exported.values()}
+                    retained = {key: name for key, name in prior.items()
+                                if name.casefold() not in replaced and os.path.lexists(dest / name)}
+
+                    def update_artifact(path, content, can_replace):
+                        path = indexmod.checked_vault_path(a.vault, path, directory=False)
+                        if os.path.lexists(path):
+                            if not can_replace:
+                                raise FileExistsError(f"产物与用户文件冲突：{path}")
+                            file_updates.append((path, path.read_bytes()))
+                            indexmod.replace_file(path, content)
+                        else:
+                            created_here = False
+                            try:
+                                with path.open("xb") as stream:
+                                    file_updates.append((path, None))
+                                    created_here = True
+                                    stream.write(content)
+                            except KeyboardInterrupt:
+                                if not created_here and os.path.lexists(path) and (path, None) not in file_updates:
+                                    file_updates.append((path, None))
+                                raise
+
+                    for name in sorted(exported.values()):
+                        update_artifact(dest / name, (staged_artifacts / name).read_bytes(), name in owned)
+                    update_artifact(manifest_path, artifactsmod.manifest_bytes(retained | exported),
+                                    artifactsmod.read_manifest(dest) is not None)
+                for relative in files:
+                    path = indexmod.checked_vault_path(a.vault, out_dir / relative, directory=False)
                     original = path.read_bytes() if path.exists() else None
                     file_updates.append((path, original))
-                    indexmod.replace_file(path, (staged[out_dir] / path.name).read_bytes())
+                    indexmod.replace_file(path, (staged[out_dir] / relative).read_bytes())
         except BaseException as error:
             restore = Path.rename if replacing else _move_directory
             _rollback(error, [
                 *((path, lambda path=path, original=original: _restore_file(path, original))
                   for path, original in reversed(file_updates)),
+                *((path, path.rmdir) for path in reversed(created_dirs)),
                 *((path, path.unlink) for path in reversed(new_images)),
                 *((target, lambda target=target, new=new: restore(target, new))
                   for target, new in reversed(moves) if target.exists() and not new.exists()),
@@ -335,9 +406,10 @@ def _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
                 shutil.rmtree(stage)
 
 
-def _load_session_steps(file_path: str, source_opt: str, *, with_images: bool = False):
+def _load_session_steps(file_path: str, source_opt: str, *, with_images: bool = False,
+                        with_artifacts: bool = False):
     records, meta = adapters.load(file_path, source_opt)
-    steps = parse.parse_records(records, with_images=with_images)
+    steps = parse.parse_records(records, with_images=with_images, with_artifacts=with_artifacts)
     origin_id = (meta.get("session_id") or os.path.splitext(os.path.basename(file_path))[0]).strip()
     source = meta.get("source", "session")
     legacy_id = None
@@ -414,9 +486,10 @@ def cmd_import(a) -> int:
     if not os.path.isdir(a.vault):
         print(f"--vault 不是有效目录：{a.vault}", file=sys.stderr)
         return 1
+    a.vault = str(Path(a.vault).resolve())
     try:
         steps, meta, origin_id, source, legacy_id = _load_session_steps(
-            a.file, a.source, with_images=a.images,
+            a.file, a.source, with_images=a.images, with_artifacts=not a.no_artifacts,
         )
     except Exception as e:
         print(f"读取/解析失败（{a.source}）：{e}", file=sys.stderr)
@@ -532,9 +605,29 @@ def cmd_import(a) -> int:
         if ambiguous_attachments and a.images and not mixed:
             raise ValueError(f"附件目录包含子目录或链接：{attach_abs}")
         preserve_attachments = attach_abs.exists() and (mixed or ambiguous_attachments)
+        artifacts = None
+        if not a.no_artifacts:
+            fallback_dirs = []
+            for folder in sorted(matches, key=lambda folder: folder != out_dir):
+                directory = folder / "artifacts"
+                try:
+                    directory = indexmod.checked_vault_path(a.vault, directory)
+                except ValueError:
+                    continue
+                if _regular_directory(directory):
+                    fallback_dirs.append(directory)
+            existing = out_dir / "artifacts"
+            reserved = set()
+            if mixed and _regular_directory(existing):
+                manifest = artifactsmod.read_manifest(existing) or {}
+                owned = set(manifest.values())
+                reserved = {path.name for path in existing.iterdir()
+                            if path.name not in owned or not _regular_file(path)}
+            artifacts = artifactsmod.collect_artifacts(steps, meta, fallback_dirs=fallback_dirs,
+                                                       reserved_names=reserved)
         stats = _render_export(steps, clustering, out_dir, slug, attach_abs, attach_rel, a,
                                origin_id, source, project, replacing=replacing, mixed=mixed,
-                               preserve_attachments=preserve_attachments)
+                               preserve_attachments=preserve_attachments, artifacts=artifacts)
         removed = _dedupe(matches, layout_parents, a.vault, sessions_dir, attachment_root, out_dir, attach_abs)
     except (OSError, ValueError) as error:
         print(f"导入失败：{error}", file=sys.stderr)
@@ -542,8 +635,9 @@ def cmd_import(a) -> int:
     if removed:
         print(f"  （取代同源旧版：{', '.join(removed)}）")
     print(f"✓ {project}/{agent_dir}/{slug}")
+    artifact_stats = f" · {stats['artifacts']} artifacts" if stats["artifacts"] else ""
     print(f"  {stats['steps']} steps · {stats['topics']} topics · {stats['images']} img · "
-          f"{used_backend} · {a.lang} · {title}")
+          f"{used_backend} · {a.lang} · {title}{artifact_stats}")
 
     if not a.no_index:
         return cmd_index(a)
@@ -873,6 +967,7 @@ def main(argv=None) -> int:
     pi.add_argument("--no-fallback", action="store_true", help="don't fall back to time on CLI harness failure")
     pi.add_argument("--attachments", default="_attachments/sessions", help="where images go (vault-relative)")
     pi.add_argument("--images", action="store_true", help="extract screenshots (default: text-only)")
+    pi.add_argument("--no-artifacts", action="store_true", help="skip archiving session artifacts")
     pi.add_argument("--slug", default=None, help="override auto name (<date>-<source>-<title>)")
     pi.add_argument("--project", help="override the detected project directory")
     pi.add_argument("--recluster", action="store_true",

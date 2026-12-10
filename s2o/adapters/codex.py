@@ -18,6 +18,7 @@ from itertools import islice
 from pathlib import Path
 
 from . import _lookup_files, _record_project, is_internal_cluster_workspace, resolve_project
+from ..artifacts import path_key, scratch_dirs_in
 from ..parse import read_jsonl
 
 # Codex 以 user 角色注入的系統內容(不是使用者真的打的字)
@@ -172,6 +173,7 @@ def load(src_path):
     """→ (records, meta)。meta.date = session_meta 起始時間;session_id = Codex session id。"""
     records = []
     date = sid = cwd = project = ""
+    scratch_dirs = {}
     pending = None
 
     def flush():
@@ -190,13 +192,22 @@ def load(src_path):
         if not isinstance(q, dict):
             continue
         ts = rec.get("timestamp") or ""
+        qt = q.get("type")
+        if not isinstance(qt, str):
+            qt = ""
+        if (typ == "session_meta" or typ == "response_item"
+                and (qt in {"function_call", "custom_tool_call", "custom_tool_call_output"}
+                     or qt == "message" and q.get("role") == "assistant")):
+            # Decode structured arguments before scanning them, particularly Windows paths.
+            raw = q.get("arguments") if qt == "function_call" else q.get("input")
+            for directory in scratch_dirs_in(_args(raw) or q):
+                scratch_dirs.setdefault(path_key(directory), directory)
         if typ == "session_meta":
             sid = sid or str(q.get("id") or q.get("session_id") or "")
             date = date or q.get("timestamp") or ts
             workspace, resolved = _workspace(q)
             cwd, project = cwd or workspace, project or resolved
             continue
-        qt = q.get("type")
         message = _message(typ, q)
         if message:
             role, text, images, origin = message
@@ -230,4 +241,5 @@ def load(src_path):
     internal = is_internal_cluster_workspace(cwd)
     return records, {"date": date, "title": first_user[:50].strip(), "session_id": sid,
                      "cwd": cwd, "project": "" if internal else project,
-                     "internal_cluster": internal}
+                     "internal_cluster": internal,
+                     "scratch_dirs": list(scratch_dirs.values())}

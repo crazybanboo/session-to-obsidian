@@ -131,15 +131,20 @@ def iter_session_mds(sessions_dir) -> list[tuple[str, str | None, str | None]]:
     def scan(directory, parts):
         with os.scandir(directory) as stream:
             entries = list(stream)
+        notes = []
         if (len(parts) == 1
                 or len(parts) >= 2 and parts[-2].casefold() in _AGENT_DIRS):
             project = parts[0] if len(parts) == 3 else None
             agent = parts[-2] if len(parts) >= 2 else None
-            rows[len(parts) - 1].extend((note.path, project, agent)
-                                        for note in entries if _is_note(note))
+            notes = [note for note in entries if _is_note(note)]
+            rows[len(parts) - 1].extend((note.path, project, agent) for note in notes)
         if len(parts) < 3:
             for child in _session_dirs(entries):
                 if len(parts) == 2 and parts[-1].casefold() not in _AGENT_DIRS:
+                    continue
+                if child.name.casefold() == "artifacts" and any(
+                    read_frontmatter(note.path).get("originSessionId") for note in notes
+                ):
                     continue
                 scan(child.path, (*parts, child.name))
 

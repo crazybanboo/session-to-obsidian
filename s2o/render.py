@@ -9,8 +9,11 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
+from urllib.parse import quote
 
-from . import i18n
+from . import i18n, index
+from .artifacts import MANIFEST_NAME, Artifact, link_target, manifest_bytes, path_key, safe_saved_name
 from .parse import Step, oneline
 
 PCOLORS = ["1", "2", "3", "4", "5", "6"]  # 紅橙黃綠青紫,循環
@@ -26,7 +29,14 @@ _AUTOLINK_RE = re.compile(
 _CLOSE_TAG_RE = re.compile(r"</([A-Za-z][A-Za-z0-9_.:-]*)\s*>")
 _OPEN_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_.:-]*)(?:\s[^<>]*?)?(/?)>")
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_ARTIFACT_TOKEN = re.compile(r"\\.|[\x60\[]|<!--|(?m:^[ \t]{0,3}::orca-visual\{)")
+_VISUAL_LINE = re.compile(r"[ \t]{0,3}::orca-visual\{([^\r\n]*)\}[ \t]*(?=\r?$)", re.M)
+_VISUAL_ATTRIBUTE = re.compile(r"""(\w+)=(?:"((?:\\["\\]|[^"])*)"|'([^']*)')""")
+_LINK_LABEL_TOKEN = re.compile(r"\\.|[\x60\[\]]")
+_LINK_TITLE_END = re.compile(r"""\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))\s*\)""")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_QUOTE_PREFIX = re.compile(r"^[ \t]{0,3}>[ \t]?")
+_LIST_PREFIX = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]{1,4}")
 
 _SAFE_VOID_TAGS = frozenset({"br", "hr", "wbr", "img"})
 _SAFE_PAIRED_TAGS = frozenset({
@@ -71,6 +81,199 @@ def _find_code_span_end(t: str, start: int, ticks: int, limit: int) -> int | Non
     return None
 
 
+def _strip_container(line, container):
+    for part in container:
+        if part is None:
+            if not (quote_prefix := _QUOTE_PREFIX.match(line)):
+                return None
+            line = line[quote_prefix.end():]
+        elif line.startswith(" " * part) or not line.strip():
+            line = line[part:]
+        else:
+            return None
+    return line
+
+
+def _fence_lines(lines):
+    """Track fenced code inside block quotes and list items."""
+    fence, container, list_container = None, (), ()
+    block_comment = False
+    for ln in lines:
+        line = ln.rstrip("\r\n").expandtabs(4)
+        candidate = _strip_container(line, container) if fence else None
+        if candidate is None:
+            fence = None
+            candidate = _strip_container(line, list_container)
+            if candidate is None:
+                list_container = ()
+                candidate = line
+            container = list_container
+            while True:
+                if prefix := _QUOTE_PREFIX.match(candidate):
+                    container += (None,)
+                elif prefix := _LIST_PREFIX.match(candidate):
+                    container += (prefix.end(),)
+                    list_container = container
+                else:
+                    break
+                candidate = candidate[prefix.end():]
+            if block_comment or candidate.lstrip().startswith("<!--"):
+                block_comment = "-->" not in candidate
+                yield ln, False, None
+                continue
+        nxt_fence, marker = _fence_transition(candidate, fence)
+        yield ln, marker or fence is not None, nxt_fence if not container else None
+        fence = nxt_fence
+
+
+def _prose_segments(t: str):
+    """Yield spans of text outside fenced code blocks."""
+    pos = 0
+    seg_start: int | None = None
+    for ln, is_code, _ in _fence_lines(t.splitlines(keepends=True)):
+        if is_code:
+            if seg_start is not None:
+                yield seg_start, pos
+                seg_start = None
+        elif seg_start is None:
+            seg_start = pos
+        pos += len(ln)
+    if seg_start is not None:
+        yield seg_start, pos
+
+
+def _link_destination(t, start, limit):
+    """Return the destination span and path of an inline Markdown link."""
+    end_line = t.find("\n", start, limit)
+    if end_line != -1:
+        limit = end_line
+    depth, start = 1, start + 1
+    while token := _LINK_LABEL_TOKEN.search(t, start, limit):
+        start = token.end()
+        if token[0] == "[":
+            depth += 1
+        elif token[0] == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        elif token[0] == "\x60":
+            while start < limit and t[start] == "\x60":
+                start += 1
+            closing = _find_code_span_end(t, start, start - token.start(), limit)
+            if closing is not None:
+                start = closing
+    if depth or start >= limit or t[start] != "(":
+        return None
+    start += 1
+    while start < limit and t[start] in " \t":
+        start += 1
+    if start == limit:
+        return None
+    if t[start] == "<":
+        end = t.find(">", start + 1, limit)
+        if end != -1 and (_LINK_TITLE_END.match(t, end + 1, limit)
+                          or re.match(r"\s*\)", t[end + 1:limit])):
+            return start, end + 1, t[start + 1:end]
+        return None
+    depth = 0
+    for end in range(start, limit):
+        if not depth and t[end] in " \t" and _LINK_TITLE_END.match(t, end, limit):
+            return start, end, t[start:end]
+        if t[end] == "(":
+            depth += 1
+        elif t[end] == ")":
+            if depth == 0:
+                destination = t[start:end].rstrip()
+                return start, start + len(destination), destination
+            depth -= 1
+    return None
+
+
+def artifact_references(t: str):
+    """Yield (start, end, target, directive title) for active artifact references."""
+    if "[" not in t and "::orca-visual" not in t:
+        return
+    comment_end = 0
+    for start, limit in _prose_segments(t):
+        start = max(start, comment_end)
+        while token := _ARTIFACT_TOKEN.search(t, start, limit):
+            start = token.end()
+            if token[0] == "\x60":
+                while start < limit and t[start] == "\x60":
+                    start += 1
+                closing = _find_code_span_end(t, start, start - token.start(), limit)
+                if closing is not None:
+                    start = closing
+            elif token[0] == "<!--":
+                closing = t.find("-->", start)
+                comment_end = len(t) if closing == -1 else closing + 3
+                start = comment_end
+            elif token[0] == "[":
+                if destination := _link_destination(t, token.start(), limit):
+                    first, last, target = destination
+                    yield first, last, target, None
+                    start = last
+            elif token[0].lstrip().startswith("::orca-visual"):
+                if directive := _VISUAL_LINE.match(t, token.start(), limit):
+                    attrs = {key: re.sub(r'\\(["\\])', r'\1', double) if double else single
+                             for key, double, single in _VISUAL_ATTRIBUTE.findall(directive[1])}
+                    if raw := attrs.get("file"):
+                        yield directive.start(), directive.end(), raw, attrs.get("title", "")
+                        start = directive.end()
+
+
+def _artifact_url(name: str) -> str:
+    return "artifacts/" + "".join(quote(c, safe="-_.~") if c.isascii() or c.isspace() else c
+                                  for c in name)
+
+
+def _artifact_label(title: str) -> str:
+    return re.sub(r"([\\\[\]<>\x60])", r"\\\1", oneline(title))
+
+
+def _artifact_link(artifact: Artifact, *, filename: bool = False) -> str:
+    label = _artifact_label(artifact.saved_name if filename else artifact.title)
+    return f"[{label}]({_artifact_url(artifact.saved_name)})"
+
+
+def _artifact_annotation(text: str, lab: dict) -> str:
+    return f" ({text})" if lab["artifacts"] == "artifacts" else f"（{text}）"
+
+
+def _artifact_code(name: str) -> str:
+    ticks = "\x60" * (1 + max((len(run) for run in re.findall(r"\x60+", name)), default=0))
+    pad = " " if name.startswith("\x60") or name.endswith("\x60") else ""
+    return f"{ticks}{pad}{name}{pad}{ticks}"
+
+
+def rewrite_artifact_links(text: str, path_map: dict[str, Artifact],
+                           visual_map: dict[str, Artifact], lab: dict) -> str:
+    if not path_map and not visual_map:
+        return text
+    pieces, previous = [], 0
+    for start, end, raw, title in artifact_references(text):
+        if title is not None:
+            artifact = visual_map.get(raw)
+            if not artifact:
+                continue
+            display = title or artifact.title
+            link = f"[{_artifact_label(display)}]({_artifact_url(artifact.saved_name)})"
+            colon = ": " if lab["artifacts"] == "artifacts" else "："
+            replacement = f"> 🌐 **{lab['artifact_visual']}**{colon}{link}"
+            if display != artifact.saved_name:
+                replacement += _artifact_annotation(_artifact_code(artifact.saved_name), lab)
+        else:
+            path, fragment = link_target(raw)
+            artifact = path_map.get(path_key(path)) or path_map.get(path)
+            if not artifact:
+                continue
+            fragment = fragment.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+            replacement = _artifact_url(artifact.saved_name) + fragment
+        pieces.extend((text[previous:start], replacement))
+        previous = end
+    return "".join((*pieces, text[previous:]))
+
+
 def escape_html_tags(t: str, *, allow_safe_html: bool = True) -> str:
     """轉義會破壞 Obsidian Live Preview 的裸 HTML 類標籤(跳過 fenced code / inline code / autolink / 已轉義)。
 
@@ -81,30 +284,11 @@ def escape_html_tags(t: str, *, allow_safe_html: bool = True) -> str:
     if not t or "<" not in t:
         return t
 
-    # 先按行切出非圍欄區間 [seg_start, seg_end)
-    segments: list[tuple[int, int]] = []
-    fence: tuple[str, int] | None = None
-    pos = 0
-    seg_start: int | None = None
-    for ln in t.splitlines(keepends=True):
-        nxt_fence, is_fence_ln = _fence_transition(ln.rstrip("\r\n"), fence)
-        if is_fence_ln or fence is not None:
-            if seg_start is not None:
-                segments.append((seg_start, pos))
-                seg_start = None
-        else:
-            if seg_start is None:
-                seg_start = pos
-        fence = nxt_fence
-        pos += len(ln)
-    if seg_start is not None:
-        segments.append((seg_start, pos))
-
     escape_at: set[int] = set()
     # (char_offset, kind, tag_name_lower), 只收集 allow_safe_html=True 時需檢查配對的標籤
     tags: list[tuple[int, str, str]] = []
 
-    for s_start, s_end in segments:
+    for s_start, s_end in _prose_segments(t):
         i = s_start
         while i < s_end:
             ch = t[i]
@@ -193,14 +377,9 @@ def _dwidth(s: str) -> int:
 
 
 def demote_headings(t: str) -> str:
-    out, fence = [], None  # fence = (圍欄字元, 長度),None=不在 fence 內
-    for ln in t.split("\n"):
-        nxt_fence, is_fence_ln = _fence_transition(ln, fence)
-        if is_fence_ln:
-            fence = nxt_fence
-            out.append(ln)
-            continue
-        if fence is None:
+    out, fence = [], None
+    for ln, is_code, fence in _fence_lines(t.split("\n")):
+        if not is_code:
             m = re.match(r"\s*#{1,6}\s+(.*\S)\s*$", ln)
             if m:
                 out.append(f"**{m.group(1)}**")
@@ -237,7 +416,7 @@ def _write_images(steps, groups_idx, attach_abs, noimg):
 def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
            attach_abs: str, attach_rel: str, noimg: bool = True,
            origin_id: str = "", source: str = "", lang: str = i18n.DEFAULT_LANG,
-           project: str = "") -> dict:
+           project: str = "", artifacts: list[Artifact] | None = None) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     lab = i18n.L(lang)
     title = clustering.get("title") or slug
@@ -245,6 +424,40 @@ def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
               for t in clustering.get("topics", [])]
     imgmap, img_n = _write_images(steps, [g["idxs"] for g in groups], attach_abs, noimg)
     headings = [_heading(gi, g["name"], lab) for gi, g in enumerate(groups)]
+    artifacts = artifacts or []
+    artifact_n = len(artifacts)
+    path_map, visual_map, step_visuals, step_artifacts = {}, {}, {}, {}
+    if artifacts:
+        directory = Path(out_dir) / "artifacts"
+        index.checked_vault_path(out_dir, directory)
+        entries, names = {}, set()
+        for artifact in artifacts:
+            name = artifact.saved_name
+            if not safe_saved_name(name) or name.casefold() in names:
+                raise ValueError(f"Invalid artifact filename: {name!r}")
+            names.add(name.casefold())
+            key = artifact.source_key or (f"path:{path_key(artifact.source_path)}"
+                                          if artifact.source_path else f"artifact:{name.casefold()}")
+            if key in entries:
+                raise ValueError(f"Duplicate artifact identity: {key!r}")
+            entries[key] = name
+        for name in (*entries.values(), MANIFEST_NAME):
+            index.checked_vault_path(out_dir, directory / name, directory=False)
+        directory.mkdir(exist_ok=True)
+        for artifact in artifacts:
+            index.replace_file(directory / artifact.saved_name, artifact.data)
+            if artifact.source_path:
+                path_map[path_key(artifact.source_path)] = artifact
+            if artifact.kind == "visual":
+                if artifact._visual_references:
+                    for step_index, raw in artifact._visual_references:
+                        step_visuals.setdefault(step_index, {})[raw] = artifact
+                else:
+                    for alias in artifact.aliases:
+                        visual_map[alias] = artifact
+            for step_index in artifact.step_indices:
+                step_artifacts.setdefault(step_index, []).append(artifact)
+        index.replace_file(directory / MANIFEST_NAME, manifest_bytes(entries))
 
     # ── Canvas:每組一彩色 group 框,框內步驟直排,截圖掛右側 ──
     nodes, edges, Y, prev = [], [], 0, None
@@ -295,13 +508,25 @@ def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
             project_clean = project.replace("\n", " ").replace("\r", " ")
             L.append(f"project: {json.dumps(project_clean, ensure_ascii=False)}")
         L += ["---", ""]
+    artifact_stats = f" · {artifact_n} {lab['artifacts']}" if artifact_n else ""
     L += [f"# {escape_html_tags(title, allow_safe_html=False)}\n",
           f"> {len(steps)} {lab['steps']} · {len(groups)} {lab['topics']} · {img_n} {lab['images']}"
-          f" · {lab['canvas']} [[{slug}.canvas]]\n",
+          f"{artifact_stats} · {lab['canvas']} [[{slug}.canvas]]\n",
           f"## {lab['contents']}\n"]
     for gi, g in enumerate(groups):
         nums = " ".join(f"#{i + 1}" for i in g["idxs"])
         L.append(f"- [[#{headings[gi]}|{g['name']}]] · {len(g['idxs'])} {lab['steps']} `{nums}`")
+    if artifacts:
+        L.append(f"\n## {lab['artifacts']}\n")
+        for artifact in artifacts:
+            icon = "🌐" if artifact.kind == "visual" else "📄"
+            details = []
+            if artifact.title != artifact.saved_name:
+                details.append(_artifact_code(artifact.saved_name))
+            if artifact.step_indices:
+                details.append(" ".join(f"#{i + 1}" for i in artifact.step_indices))
+            suffix = _artifact_annotation(" · ".join(details), lab) if details else ""
+            L.append(f"- {icon} {_artifact_link(artifact)}{suffix}")
     L.append("\n---\n")
     for gi, g in enumerate(groups):
         L.append(f"\n# {headings[gi]}\n")
@@ -309,8 +534,9 @@ def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
             s = steps[i]
             L.append(f"## #{i + 1} · {step_heading(s.intent)}")
             L.append(f"> **{lab['asked']}**:{escape_html_tags(oneline(s.intent), allow_safe_html=False)}\n")
-            L.append(escape_html_tags(demote_headings(s.prose), allow_safe_html=True)
-                     if s.prose else f"_{lab['tool_only']}_")
+            prose = rewrite_artifact_links(s.prose, path_map, visual_map | step_visuals.get(i, {}), lab)
+            L.append(escape_html_tags(demote_headings(prose), allow_safe_html=True)
+                     if prose else f"_{lab['tool_only']}_")
             meta = []
             if s.tools:
                 meta.append(f"🔧 {', '.join(sorted(set(s.tools)))}")
@@ -320,9 +546,13 @@ def render(steps: list[Step], clustering: dict, out_dir: str, slug: str,
                             (" …" if len(fl) > 10 else ""))
             if meta:
                 L.append("\n" + " · ".join(meta))
+            if i in step_artifacts:
+                links = " · ".join(_artifact_link(artifact, filename=True)
+                                   for artifact in step_artifacts[i])
+                L.append(("" if meta else "\n") + "📦 " + links)
             for fn in imgmap.get(i, []):
                 L.append(f"\n![[{attach_rel}/{slug}/{fn}]]")
             L.append("\n---")
     with open(os.path.join(out_dir, f"{slug}.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L))
-    return {"steps": len(steps), "topics": len(groups), "images": img_n}
+    return {"steps": len(steps), "topics": len(groups), "images": img_n, "artifacts": artifact_n}

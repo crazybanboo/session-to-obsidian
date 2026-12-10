@@ -8,6 +8,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from .artifacts import relevant_event
+
 NOISE = re.compile(
     r"<(system-reminder|ide_opened_file|ide_selection|command-name|command-message"
     r"|command-args|local-command-stdout|local-command-stderr|local-command-caveat"
@@ -48,6 +50,7 @@ class Step:
     files: set = field(default_factory=set)
     imgs: list = field(default_factory=list)       # [{"ext":, "data": bytes, "origin": "user"|"tool"}]
     ts: float | None = None
+    artifact_events: list = field(default_factory=list)
 
     @property
     def prose(self) -> str:
@@ -58,7 +61,8 @@ class Step:
         return oneline(self.prose)[:300]
 
 
-def parse_records(records, *, with_images: bool = False) -> list[Step]:
+def parse_records(records, *, with_images: bool = False,
+                  with_artifacts: bool = True) -> list[Step]:
     """records = 可疊代的 Claude 格式訊息(dict,含 message.role/content、timestamp)。"""
     steps: list[Step] = []
     cur: Step | None = None
@@ -115,11 +119,22 @@ def parse_records(records, *, with_images: bool = False) -> list[Step]:
                     if t:
                         cur.asst.append(t)
                 elif b.get("type") == "tool_use":
-                    cur.tools.append(b.get("name", "?"))
-                    inp = b.get("input") or {}
+                    name = b.get("name", "?")
+                    cur.tools.append(name)
+                    inp = b.get("input")
+                    if not isinstance(inp, dict):
+                        continue
                     fp = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
-                    if fp:
+                    if isinstance(fp, str) and fp:
                         cur.files.add(fp)
+                    else:
+                        fp = ""
+                    metadata = inp.get("ArtifactMetadata")
+                    if with_artifacts and relevant_event(name, fp, metadata):
+                        content = next((inp[key] for key in ("Content", "content", "plan")
+                                        if isinstance(inp.get(key), str)), None)
+                        cur.artifact_events.append({"tool": name, "path": fp,
+                                                    "artifact_meta": metadata, "content": content})
     return steps
 
 

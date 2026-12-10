@@ -68,7 +68,8 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 ```
 
 - 来源自动检测（覆盖 Claude / Copilot / Codex / Antigravity），必要时可用 `--source claude|copilot|codex|agy` 显式指定。
-- 输出到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（含 `.md` 与 `.canvas`：`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别时归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录 → Agent 工具 → 年月三级分组）。
+- 输出到 `<vault>/90-Meta/sessions/<Project>/<Agent>/<日期>-<来源>-<标题>/`（含 `.md`、`.canvas`，以及在会话产出外部交付物时自动创建的 `artifacts/` 子目录：`<Project>` 优先取 Git 仓库名，非 Git 目录取工作区目录名，无法识别时归入 `Other`，也可用 `--project` 手动指定；`<Agent>` 按来源自动归入 `Claude` / `Copilot` / `Codex` / `Agy`），并自动更新 `<vault>/90-Meta/sessions/INDEX.md`（按项目目录 → Agent 工具 → 年月三级分组）。
+- **产物自动归档**：默认将对话中生成的用户可见文本交付物（Antigravity 的 `implementation_plan.md` / `walkthrough.md` 等正式产物、Orca `chat-scratch` 交互式 `.html`/`.svg`/`.md`、Claude Code `~/.claude/plans/*.md` / `ExitPlanMode` 计划）原样归档至会话目录下的 `artifacts/`（随 Git 入库，单文件上限 5 MiB；不收录 AGY `scratch/` 临时草稿、中间 `.json` 或普通项目源码），并在主笔记顶部生成「产物」清单，同时将正文中的 `::orca-visual{...}` 与本机绝对路径自动改写为可点击的 `artifacts/...` 相对链接（通过隐藏清单 `.s2o-manifest.json` 保护用户自建文件并支持重导恢复；可用 `--no-artifacts` 关闭）。
 - **去重与续写**：重复导入同一场 session 会根据 frontmatter 的 `originSessionId` 自动替换旧版（同时兼容清理早期 1 层扁平目录、2 层 Agent 目录或其他旧项目目录下的旧笔记与旧附件，并将新笔记输出到当前 `<Project>/<Agent>/` 目录；默认纯文本导入，仅在传入 `--images` 时重新提取截图），默认保留原文件夹名；在语义分群模式（`--cluster auto|claude|codex|agy` 或外部 `--topics`）下还会沿用既有主题分组，仅对新增步骤做增量分群（无新增步骤时不调用模型，摘要行显示 `reused`；若使用 `--cluster time` 或 `--recluster` 则整场重新分组）。此外，`s2o` 会自动识别并跳过自身 headless 分群残留的 `s2ocluster*` 临时会话。
 
 ## 常用选项与子命令
@@ -83,6 +84,7 @@ python "<skill_dir>/scripts/s2o.py" import "<session文件路径>" --vault "<vau
 - `--timeout <秒>`：CLI harness 调用超时秒数（默认 `180`）。
 - `--no-fallback`：整场 CLI harness 分群失败时不自动退回时间分段，直接报错退出（不影响续写增量分群失败时保留旧分组并归入「其他」的保护行为）。
 - `--images`：提取对话中的截图到 `<vault>/_attachments/sessions/<Project>/<Agent>/<slug>/`（默认纯文本，不创建附件目录）。
+- `--no-artifacts`：关闭会话产物自动归档（默认开启，自动归档 AGY 正式产物、Orca 交互式 `.html` 及 Claude Code 计划 `.md` 到 `<slug>/artifacts/`）。
 - `--subdir <相对路径>`：笔记在 Vault 内的存放根目录（默认 `90-Meta/sessions`，各场会话按项目与工具归入 `<Project>/<Agent>/<slug>/`）。
 - `--attachments <相对路径>`：图片附件在 Vault 内的存放根目录（默认 `_attachments/sessions`，按 `<Project>/<Agent>/<slug>/` 存放）。
 - `--slug <名称>`：手动指定输出文件夹名（覆盖 `<日期>-<来源>-<标题>`）。
